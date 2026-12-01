@@ -5,8 +5,8 @@
 
 use dirhandle::{
     birth_time, fstatx, mkdir_at, open_regular_at, open_regular_statx_at, partition_dirs_first, path_fd_at,
-    path_fd_beneath, rename_at, rmdir_at, statx_at, unlink_at, DirHandle, DirectoryState, EntryExt, EntryOwned,
-    OpenHandles, RenameFlags, StateChange, STATX_WITH_BTIME,
+    path_fd_beneath, path_fd_of, rename_at, rmdir_at, statx_at, unlink_at, DirHandle, DirectoryState, EntryExt,
+    EntryOwned, EntryType, OpenHandles, RenameFlags, StateChange, STATX_WITH_BTIME,
     nix::sys::stat::Mode,
 };
 use std::collections::hash_map::DefaultHasher;
@@ -617,6 +617,18 @@ fn open_at_by_name_and_from_path_fd() {
     assert!(DirHandle::open_at(&path_fd, c"sub").is_ok());
     let err = DirHandle::from_fd(path_fd).expect_err("EBADF expected");
     assert_eq!(err.raw_os_error(), Some(libc::EBADF), "{err}");
+
+    // by path, for a root the caller names: a symlink to a directory is followed, a file is none
+    let by_path: OwnedFd = path_fd_of(td.path()).unwrap();
+    assert!(has_cloexec(by_path.as_raw_fd()), "path_fd_of must be CLOEXEC");
+    assert!(DirHandle::open_at(&by_path, c"sub").is_ok());
+    assert!(DirHandle::open_at(path_fd_of(&td.path().join("benign")).unwrap(), c"inner").is_ok());
+    let err = path_fd_of(&td.path().join("plain.txt")).expect_err("ENOTDIR expected");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+    // and a mode says what it is of
+    let type_of = |name: &str| EntryType::from_mode(fs::symlink_metadata(td.path().join(name)).unwrap().mode());
+    assert!(type_of("sub").is_dir() && type_of("benign").is_symlink() && type_of("plain.txt").is_file());
+    assert!(!type_of("sub").is_file());
 }
 
 #[test]

@@ -12,7 +12,7 @@ use miniutils::{ToDebug, ToDisplay};
 use nix::{
     dir::{Dir, Entry, Iter, Type},
     errno::Errno,
-    fcntl::{fcntl, openat2, readlinkat, AtFlags, FcntlArg, OFlag, OpenHow, ResolveFlag},
+    fcntl::{fcntl, open, openat2, readlinkat, AtFlags, FcntlArg, OFlag, OpenHow, ResolveFlag},
     sys::stat::{fstat, fstatat, mkdirat, Mode},
     unistd::{unlinkat, UnlinkatFlags},
     NixPath,
@@ -149,12 +149,19 @@ bitflags! {
 Since we cannot import [std::sys] directly (it's private), we need to
 define our own `EntryType`, which is functionally a copy of the original
 `std::sys::pal::unix::fs::FileType`.
+
+[EntryType::from_mode] makes one of the mode of a `stat` or a `statx`,
+to ask what it is instead of masking with `S_IFMT` by hand.
 */
 #[derive(Debug, Clone, Copy, Hash)]
 pub struct EntryType(libc::mode_t);
 
 #[rustfmt::skip]
 impl EntryType {
+    /// The type the `st_mode` of a `stat` names, or the `stx_mode` of a `statx` widened (`.into()`).
+    #[inline]
+    pub const fn from_mode(mode: libc::mode_t) -> Self { Self(mode) }
+
     #[inline]
     pub fn is_dir(&self)     -> bool { self.is(libc::S_IFDIR) }
     #[inline]
@@ -2702,6 +2709,16 @@ still borrow the handle itself.
 */
 pub fn path_fd_at<Fd: AsFd, P: ?Sized + NixPath>(dirfd: Fd, name: &P) -> io::Result<OwnedFd> {
     openat_how(dirfd, name, PATH_FD_FLAGS.union(OFlag::O_NOFOLLOW), RESOLVE_NO_LINKS)
+}
+
+/**
+An `O_PATH` fd of the directory at `path`, symlinks in it followed: the
+way in for a root the caller names and trusts, where [path_fd_at] and
+[path_fd_beneath] are for what lies below one. Needs no read permission
+on the directory. `ENOTDIR` for anything but a directory.
+*/
+pub fn path_fd_of<P: ?Sized + NixPath>(path: &P) -> io::Result<OwnedFd> {
+    Ok(open(path, PATH_FD_FLAGS.union(OFlag::O_CLOEXEC), Mode::empty())?)
 }
 
 /**
