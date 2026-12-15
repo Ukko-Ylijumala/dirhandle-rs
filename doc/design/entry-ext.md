@@ -1,6 +1,6 @@
 # EntryExt — enriched directory entry
 
-`EntryExt<'h>` is built from a directory record (`EntryExt::from_record`, what the iterators use since 0.8; `EntryExt::new` still takes a `nix::dir::Entry`) and aims to feel like `std::fs::DirEntry` with a few additions. It is the unit yielded by every public iterator on `DirHandle`.
+`EntryExt<'h>` is built from a directory record (`EntryExt::from_record`, what the iterators use since 0.7.4; `EntryExt::new` still takes a `nix::dir::Entry`) and aims to feel like `std::fs::DirEntry` with a few additions. It is the unit yielded by every public iterator on `DirHandle`.
 
 ## Compact layout (v0.5.0)
 

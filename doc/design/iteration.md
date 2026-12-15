@@ -2,7 +2,7 @@
 
 `DirHandle` exposes four iteration entry points plus a low-level escape hatch. All of them filter out `.` and `..` and yield `EntryExt`.
 
-Since 0.8 a handle is its fd and nothing else: the directory is read with `getdents64` by a `DirReader` that lives for one pass (see "The reader" below). There is no libc `DIR` stream and no `nix::dir::Dir` behind it any more. "`readdir`" in this document and in the API docs means that read.
+Since 0.7.4 a handle is its fd and nothing else: the directory is read with `getdents64` by a `DirReader` that lives for one pass (see "The reader" below). There is no libc `DIR` stream and no `nix::dir::Dir` behind it any more. "`readdir`" in this document and in the API docs means that read.
 
 Entries whose file type cannot be determined (`d_type` is `DT_UNKNOWN` and the `fstatat` fallback fails) are **yielded, not dropped** — their `file_type()` returns `None` and they classify as non-directories everywhere (lookahead heuristic, `entries()`, state counts/hashes). Dropping them would make a listable-but-unsearchable directory iterate as empty on filesystems that don't populate `d_type`.
 
@@ -14,7 +14,7 @@ On such `d_type`-less filesystems (some XFS configurations, NFS, FAT), note that
 - `iter_stat()` — same as `iter()`, but `stat()`s each entry eagerly before yielding.
 - `iter_untracked()` — a plain pass (straight `readdir` order, see below) that also skips state tracking: no `DirectoryState` is computed, so no directory `fstat` and no per-entry digest. For scanners that collect or partition the entries themselves and never use the handle's state; the handle's `DirectoryState` is left as it was.
 - `iter_sorted()` — materialises the entries in one `Vec`, moves the directories to the front in place (`partition_dirs_first`, public: a walker that collects entries itself and schedules subdirectories differently can use the same step), sorts each half alphabetically, and yields all directories first then all files. Returns a `DirHandleIterSorted` that owns the materialised entries as a plain `vec::IntoIter` (an `ExactSizeIterator`). It no longer goes through `entries_sorted()` plus an `append`, which copied every file entry a second time into another large allocation.
-- `unsafe raw_iter()` — every record as an `EntryExt`, `.`/`..` included, in the kernel's order, as `Result<EntryExt, Errno>` items (`DirRawIter`); a read error is the last item. Marked `unsafe` as a speed bump only: it bypasses the dot filtering and the state tracking. `for_each()` is the closure form. (Up to 0.7 these handed out nix's `Peekable<Iter>` and `nix::dir::Entry`.)
+- `unsafe raw_iter()` — every record as an `EntryExt`, `.`/`..` included, in the kernel's order, as `Result<EntryExt, Errno>` items (`DirRawIter`); a read error is the last item. Marked `unsafe` as a speed bump only: it bypasses the dot filtering and the state tracking. `for_each()` is the closure form. (Up to 0.7.3 these handed out nix's `Peekable<Iter>` and `nix::dir::Entry`.)
 
 `DirHandle::lookup(name)` builds a single `EntryExt` for a known name without a listing: one `fstatat`, which supplies the inode and type and fills the entry's stat cache. It takes `&self` and never touches the stream. Its inode is `st_ino`, a listed entry's is `d_ino`: on a mount point the two differ (the covered directory against the root of what is mounted), so there the looked-up entry neither equals the listed one nor digests like it.
 
@@ -38,7 +38,7 @@ A `readdir` error terminates the pass. Errors must **not** be skipped-and-contin
 
 A listing that ends early must not pass for the directory, so every form that reads the whole directory inside one call says so in what it returns: `try_entries()` / `try_entries_sorted()` and `for_each()` as an `io::Result`, `iter_sorted()` through `DirHandleIterSorted::error()` (known before the first entry is yielded, since the directory has been read by then), as `iter()` does through `DirHandleIter::error()`. An accessor on the handle would not do for the collecting forms: the entries they return keep the handle mutably borrowed. The infallible `entries()` / `entries_sorted()` remain for callers that have them, deprecated: after an error they return what was read before it.
 
-The integration test `readdir_error_ends_pass_without_finalizing` provokes a real `getdents64` failure by `dup2`-ing a regular file over the handle's fd. (Historical: up to 0.7 the listing went through nix, and nix 0.30 drove `readdir_r` while only checking for `-1`, so every error surfaced as a clean end of the listing and partial listings were finalised as the directory's state. That is where the test comes from.)
+The integration test `readdir_error_ends_pass_without_finalizing` provokes a real `getdents64` failure by `dup2`-ing a regular file over the handle's fd. (Historical: up to 0.7.3 the listing went through nix, and nix 0.30 drove `readdir_r` while only checking for `-1`, so every error surfaced as a clean end of the listing and partial listings were finalised as the directory's state. That is where the test comes from.)
 
 ## The reader
 
@@ -52,10 +52,10 @@ The integration test `readdir_error_ends_pass_without_finalizing` provokes a rea
 
 ## Rewind semantics
 
-The read position belongs to the fd. `DirHandle::moved` says that it may be off the start: the first read of every pass sets it, having first rewound (`lseek` to 0) if it was already set. So a handle that is listed once never rewinds, a second pass costs one `lseek`, and a pass that was dropped midway leaves nothing to clean up: the next one starts over. `from_fd()` sets the flag at construction, since an fd handed in may have been read before. (Up to 0.7 nix's `Iter` rewound in its `Drop`, after every pass.)
+The read position belongs to the fd. `DirHandle::moved` says that it may be off the start: the first read of every pass sets it, having first rewound (`lseek` to 0) if it was already set. So a handle that is listed once never rewinds, a second pass costs one `lseek`, and a pass that was dropped midway leaves nothing to clean up: the next one starts over. `from_fd()` sets the flag at construction, since an fd handed in may have been read before. (Up to 0.7.3 nix's `Iter` rewound in its `Drop`, after every pass.)
 
 `DirectoryState` finalisation is stricter than rewinding: it only happens when a pass runs to clean exhaustion. Dropping the iterator early, or a `readdir` error ending the pass, skips the state update (`when` stays `None`), so a later complete pass computes it instead.
 
 ## Thread-safety
 
-`DirHandle` is `Send` and `Sync` (asserted at compile time). Listing takes `&mut self`, because the read position is shared state of the open file description: two passes over one handle at once would each get part of the directory. Everything that takes `&self` works on the fd alone and does not touch the position. Keep it that way: a new method that reads or seeks takes `&mut self`. To list the same directory from two places, `try_clone()` reopens it as a second handle with its own fd and position (a `dup` would share the position). (Up to 0.7 a handle held libc's `DIR*` and was not `Sync`; `OpenHandles` had an `unsafe impl Sync` resting on the same rule.)
+`DirHandle` is `Send` and `Sync` (asserted at compile time). Listing takes `&mut self`, because the read position is shared state of the open file description: two passes over one handle at once would each get part of the directory. Everything that takes `&self` works on the fd alone and does not touch the position. Keep it that way: a new method that reads or seeks takes `&mut self`. To list the same directory from two places, `try_clone()` reopens it as a second handle with its own fd and position (a `dup` would share the position). (Up to 0.7.3 a handle held libc's `DIR*` and was not `Sync`; `OpenHandles` had an `unsafe impl Sync` resting on the same rule.)

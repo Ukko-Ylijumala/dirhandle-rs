@@ -1809,7 +1809,7 @@ impl DirHandle {
     iterator's lifetime. The `unsafe` marker is a deliberate speed bump -
     it forces callers to acknowledge that they are bypassing the
     `.`/`..` filtering and the state tracking of the safe iterators.
-    (Up to 0.7 this returned nix's `Peekable<Iter>` over a libc `DIR`
+    (Up to 0.7.3 this returned nix's `Peekable<Iter>` over a libc `DIR`
     stream, which the handle no longer has.)
     */
     pub unsafe fn raw_iter<'handle>(&'handle mut self) -> DirRawIter<'handle> {
@@ -1821,7 +1821,7 @@ impl DirHandle {
 
     /**
     Run a closure on each record of the directory, as an [EntryExt]:
-    lower-level but safe access to what `raw_iter()` yields. (Up to 0.7
+    lower-level but safe access to what `raw_iter()` yields. (Up to 0.7.3
     the closure took a [nix::dir::Entry]; `file_name()`, `ino()` and
     `file_type()` read the same on both.)
 
@@ -2093,7 +2093,7 @@ impl SizeOf for DirHandle {
     Nothing: a handle is its fd and its [DirectoryState], both inline and
     counted by the caller via `size_of::<DirHandle>()`. The buffer a
     listing reads into belongs to the pass, not to the handle (see
-    `DirReader`); up to 0.7 a handle carried libc's `DIR` stream, 32 KiB
+    `DirReader`); up to 0.7.3 a handle carried libc's `DIR` stream, 32 KiB
     to 1 MiB of heap for as long as it was open.
     */
     fn size_of_children(&self, _context: &mut Context) {}
@@ -2117,7 +2117,7 @@ struct DirRecord<'b> {
 /**
 The reader of one pass over a directory fd: `getdents64` into a buffer,
 and a cursor over the records in it. It replaces libc's `DIR` stream and
-nix's iterator over that (up to 0.7), which cost three more syscalls per
+nix's iterator over that (up to 0.7.3), which cost three more syscalls per
 directory (`fdopendir` asks `fstat` and `fcntl` twice), a buffer of
 `st_blksize` allocated at every open, and an allocated `CString` per
 entry.
@@ -2966,7 +2966,7 @@ impl OpenHandles {
 
 /*
 OpenHandles is Send and Sync by itself now that DirHandle is (asserted
-next to DirHandle, with the invariant that keeps it true). Up to 0.7 a
+next to DirHandle, with the invariant that keeps it true). Up to 0.7.3 a
 handle held libc's `DIR*`, which is not Sync, and this was an
 `unsafe impl Sync` resting on the same invariant.
 */
