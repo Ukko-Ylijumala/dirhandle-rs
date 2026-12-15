@@ -14,7 +14,7 @@ use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat2, readlinkat, AtFlags, FcntlArg, OFlag, OpenHow, ResolveFlag},
     sys::stat::{fstat, fstatat, mkdirat, Mode},
-    unistd::{unlinkat, UnlinkatFlags},
+    unistd::{lseek, unlinkat, UnlinkatFlags, Whence},
     NixPath,
 };
 use std::{
@@ -85,6 +85,32 @@ runs the full comparison. Covers filesystem timestamp granularity (1 s
 on older filesystems, 2 s on FAT), f64 rounding and minor clock skew.
 */
 const MTIME_SLACK_SECS: f64 = 2.0;
+/**
+Filesystems (`statfs.f_type`, the values of `linux/magic.h`) whose
+directories do not move their timestamps when their entries change: the
+kernel makes the entries up as they are looked up (procfs), or adds and
+removes them without touching the parent's times (kernfs: sysfs, the
+cgroup filesystems; and the other in-kernel views). A [DirStamp] proves
+nothing there, so `state_changed_fast()` always runs the full comparison
+on them. Our own constants: libc types its ones differently per target.
+*/
+const STAMPLESS_FS: [u32; 13] = [
+    0x0000_9fa0, // proc
+    0x6265_6572, // sysfs
+    0x0027_e0eb, // cgroup
+    0x6367_7270, // cgroup2
+    0x6462_6720, // debugfs
+    0x7472_6163, // tracefs
+    0x7363_6673, // securityfs
+    0x6265_6570, // configfs
+    0x0000_1cd1, // devpts
+    0x6165_676c, // pstore
+    0xf97c_ff8c, // selinuxfs
+    0x6e73_6673, // nsfs
+    0x4249_4e4d, // binfmt_misc
+];
+/// How often an `openat2` that answers `EAGAIN` is tried again: see `openat_how()`.
+const OPEN_RETRIES: usize = 32;
 /*
 Stable typenum values for `EntryExt::typenum()`. They feed the
 [DirectoryState] digests, so they are pinned to the kernel's `d_type`
@@ -120,12 +146,19 @@ reports 1 MiB - so each handle records its own, see `dir_stream_heap()`.
 `readdir` returns records inside that buffer, and the short-lived `CString`
 name of each nix `Entry` is freed again once `EntryExt::new` has copied it.
 */
-#[cfg(feature = "size_of")]
+#[cfg(all(feature = "size_of", not(target_env = "musl")))]
 const DIR_STREAM_HEADER:  usize = 48;
-#[cfg(feature = "size_of")]
+#[cfg(all(feature = "size_of", not(target_env = "musl")))]
 const DIR_STREAM_BUF_MIN: usize = 32 * 1024;
-#[cfg(feature = "size_of")]
+#[cfg(all(feature = "size_of", not(target_env = "musl")))]
 const DIR_STREAM_BUF_MAX: usize = 1024 * 1024;
+/**
+musl's `DIR` is one fixed struct: the fd, the positions, a lock and a
+2048-byte `getdents` buffer, whatever the directory's `st_blksize`
+(`src/dirent/__dirent.h`); `malloc_usable_size()` of one is 2072.
+*/
+#[cfg(all(feature = "size_of", target_env = "musl"))]
+const DIR_STREAM_MUSL: usize = 2072;
 
 bitflags! {
     /**
@@ -1449,7 +1482,10 @@ unsafe to call `readdir` simultaneously from multiple threads.
 pub struct DirHandle {
     inner: Dir,
     state: DirectoryState,
-    /// heap bytes of glibc's DIR stream, sized at open (see `dir_stream_heap()`)
+    /// whether this filesystem's directory timestamps follow its entries:
+    /// asked once, by the first `state_changed_fast()` (see [STAMPLESS_FS])
+    stamps: Option<bool>,
+    /// heap bytes of libc's DIR stream, sized at open (see `dir_stream_heap()`)
     #[cfg(feature = "size_of")]
     stream_heap: usize,
 }
@@ -1467,7 +1503,11 @@ impl DirHandle {
     (e.g. one returned by `openat` / `openat2`). Takes ownership: the fd
     is closed when the handle drops, and also when construction fails.
     Fails with `ENOTDIR` if the fd does not refer to a directory, and with
-    `EBADF` for an `O_PATH` fd (which cannot be listed).
+    `EBADF` for an `O_PATH` fd (which cannot be listed). The directory is
+    listed from its start, wherever the fd's read position was; an fd
+    that shares its open file description with another reader (a `dup`)
+    still shares the position with it afterwards, so hand over one that
+    nothing else reads.
     */
     pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
         /*
@@ -1482,6 +1522,13 @@ impl DirHandle {
         if OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?).contains(OFlag::O_PATH) {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
+        /*
+        The fd comes with the read position of its open file description,
+        which whoever had it before (or a `dup` of it) may have moved: the
+        first pass would start from there, end cleanly, and be finalised as
+        the directory's state. Our own opens are fresh and skip this.
+        */
+        lseek(&fd, 0, Whence::SeekSet)?;
         Self::from_dir_fd(fd)
     }
 
@@ -1550,6 +1597,13 @@ impl DirHandle {
     where a listed entry carries what `readdir` said. `NotFound` if there
     is no such entry.
 
+    The inode is `st_ino`, where a listed entry has `d_ino`. The two are
+    the same number except on a mount point (and on some overlay
+    filesystems): there the listing names the directory the mount covers
+    and the stat the root of what is mounted, so the looked-up entry does
+    not equal the listed one, nor digest like it. `dev()` other than the
+    directory's own tells such an entry apart.
+
     `name` is one name, as a listing yields it - not a path: `.`, `..`,
     an empty name or one with a `/` fail with `InvalidInput`.
     */
@@ -1609,6 +1663,7 @@ impl DirHandle {
             stream_heap: dir_stream_heap(&inner),
             inner,
             state: DirectoryState::default(),
+            stamps: None,
         }
     }
 
@@ -1685,16 +1740,40 @@ impl DirHandle {
     NOTE: backdating the directory mtime (`touch -d` / `utimensat`) does
     **not** defeat the pre-check: any timestamp difference forces the full
     comparison, and those calls bump ctime as well (verified in the
-    integration tests).
+    unit tests).
+
+    NOTE: the premise holds on filesystems that keep files. It does not
+    on procfs, sysfs, the cgroup filesystems and the other in-kernel
+    views (`STAMPLESS_FS`), whose directories gain and lose entries with
+    their timestamps standing still: there the pre-check is skipped and
+    every call is a full `state_changed()`, decided by one `fstatfs` on
+    the handle's first call. A FUSE filesystem is trusted to behave like
+    a disk; one that does not needs `state_changed()`.
     */
     pub fn state_changed_fast(&mut self) -> io::Result<bool> {
         if let (Some(when), Some(stamp)) = (&self.state.when, &self.state.stamp) {
             let now: DirStamp = DirStamp::from(&self.stat()?);
-            if now == *stamp && stamp.settled_before(when) {
+            if now == *stamp && stamp.settled_before(when) && self.stamps_follow_entries() {
                 return Ok(false);
             }
         }
         self.state_changed()
+    }
+
+    /**
+    Whether this directory's timestamps move when its entries change
+    (see [STAMPLESS_FS]): one `fstatfs`, remembered for the handle. A
+    failing `fstatfs` is taken for "no", so the full comparison runs.
+    */
+    fn stamps_follow_entries(&mut self) -> bool {
+        *self.stamps.get_or_insert_with(|| {
+            // all-zero is a valid statfs, and the kernel fills it on success
+            let mut st: libc::statfs = unsafe { mem::zeroed() };
+            // SAFETY: the fd is ours and open, `st` a writable statfs for the call
+            let rc: libc::c_int = unsafe { libc::fstatfs(self.inner.as_raw_fd(), &mut st) };
+            // the magic numbers are 32 bits wide, the field's type differs per libc
+            rc == 0 && !STAMPLESS_FS.contains(&(st.f_type as u32))
+        })
     }
 
     /// `fstat()` the directory itself (not its entries).
@@ -1742,19 +1821,19 @@ impl DirHandle {
 
     NOTE: the special `.` and `..` entries will be processed as well.
 
-    NOTE: iteration stops at the first `readdir` error - skipping errors
-    would loop forever on a persistently failing stream (e.g. `ESTALE`).
+    Iteration stops at the first `readdir` error, which is returned -
+    skipping errors would loop forever on a persistently failing stream
+    (e.g. `ESTALE`). The entries before it have been passed to `f` by
+    then; they are not the whole directory.
     */
-    pub fn for_each<F>(&mut self, mut f: F)
+    pub fn for_each<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(&Entry),
     {
-        self.inner
-            .iter()
-            .map_while(Result::ok)
-            .for_each(|entry: Entry| {
-                f(&entry);
-            });
+        for entry in self.inner.iter() {
+            f(&entry?);
+        }
+        Ok(())
     }
 
     /**
@@ -1799,12 +1878,43 @@ impl DirHandle {
     Return the directory entries as a tuple of directories and files.
     The booleans specify whether to include directories and/or files.
     Entries whose type cannot be determined count as files (non-dirs).
+
+    A `readdir` error is returned instead of the entries read before it:
+    part of a directory must not pass for the whole of it.
     */
+    pub fn try_entries<'handle>(
+        &'handle mut self,
+        dirs: bool,
+        files: bool,
+    ) -> io::Result<(EntryVec<'handle>, EntryVec<'handle>)> {
+        match self.entries_inner(dirs, files) {
+            (d_vec, f_vec, None) => Ok((d_vec, f_vec)),
+            (_, _, Some(errno)) => Err(errno.into()),
+        }
+    }
+
+    /**
+    [Self::try_entries] without the error: after a `readdir` error (`EIO`,
+    `ESTALE` on NFS) the two vectors hold what was read before it, and
+    nothing says so beyond a `warn!`. Kept for callers that have it.
+    */
+    #[deprecated(note = "a readdir error leaves a partial listing unmarked: use try_entries()")]
     pub fn entries<'handle>(
         &'handle mut self,
         dirs: bool,
         files: bool,
     ) -> (EntryVec<'handle>, EntryVec<'handle>) {
+        let (d_vec, f_vec, _) = self.entries_inner(dirs, files);
+        (d_vec, f_vec)
+    }
+
+    /// The listing behind `try_entries()` and `entries()`, with the
+    /// `readdir` error that cut it short, if one did.
+    fn entries_inner<'handle>(
+        &'handle mut self,
+        dirs: bool,
+        files: bool,
+    ) -> (EntryVec<'handle>, EntryVec<'handle>, Option<Errno>) {
         /*
         An established state knows the counts of the last tracked pass: a
         capacity hint (the directory may have changed since), which saves
@@ -1818,7 +1928,8 @@ impl DirHandle {
         let mut f_vec: EntryVec<'handle> = EnhVec::new_with_capacity(if files { n_files } else { 0 });
         // everything gets partitioned (and usually sorted) afterwards, so
         // the dir-first lookahead of `iter()` would be wasted work here
-        DirHandleIter::new(self, false).plain().for_each(|entry: EntryExt<'handle>| {
+        let mut iter: DirHandleIter<'handle> = DirHandleIter::new(self, false).plain();
+        for entry in iter.by_ref() {
             match entry.file_type() {
                 Some(Type::Directory) => {
                     if dirs {
@@ -1831,17 +1942,30 @@ impl DirHandle {
                     }
                 }
             }
-        });
-        (d_vec, f_vec)
+        }
+        let error: Option<Errno> = iter.error();
+        (d_vec, f_vec, error)
     }
 
     /**
     Return the directory entries as sorted tuples of directories and files.
     Names are unique within a directory, so no two entries compare equal
     and the unstable sort (no merge buffer) gives the stable sort's order.
+    A `readdir` error is returned instead of a partial listing.
     */
+    pub fn try_entries_sorted<'handle>(
+        &'handle mut self,
+    ) -> io::Result<(EntryVec<'handle>, EntryVec<'handle>)> {
+        let (mut dirs, mut files) = self.try_entries(true, true)?;
+        dirs.sort_unstable(Sorting::Ascending);
+        files.sort_unstable(Sorting::Ascending);
+        Ok((dirs, files))
+    }
+
+    /// [Self::try_entries_sorted] without the error: see `entries()`.
+    #[deprecated(note = "a readdir error leaves a partial listing unmarked: use try_entries_sorted()")]
     pub fn entries_sorted<'handle>(&'handle mut self) -> (EntryVec<'handle>, EntryVec<'handle>) {
-        let (mut dirs, mut files) = self.entries(true, true);
+        let (mut dirs, mut files, _) = self.entries_inner(true, true);
         dirs.sort_unstable(Sorting::Ascending);
         files.sort_unstable(Sorting::Ascending);
         (dirs, files)
@@ -1852,6 +1976,10 @@ impl DirHandle {
     - skips the special `.` and `..` entries
     - returns directory entries before all other entries
     - sorts both entry lists alphabetically (separately)
+
+    The whole directory is read before the first entry is yielded, so a
+    `readdir` error has happened by then: ask `error()` on the iterator
+    before trusting the listing as complete, as with `iter()`.
     */
     pub fn iter_sorted(&'_ mut self) -> DirHandleIterSorted<'_> {
         /*
@@ -1866,12 +1994,14 @@ impl DirHandle {
             None => 0,
         };
         let mut all: Vec<EntryExt<'_>> = Vec::with_capacity(hint);
-        all.extend(DirHandleIter::new(self, false).plain());
+        let mut iter: DirHandleIter<'_> = DirHandleIter::new(self, false).plain();
+        all.extend(iter.by_ref());
+        let error: Option<Errno> = iter.error();
         let n_dirs: usize = partition_dirs_first(&mut all);
         // names are unique within a directory: the unstable sort is stable here
         all[..n_dirs].sort_unstable();
         all[n_dirs..].sort_unstable();
-        DirHandleIterSorted(all.into_iter())
+        DirHandleIterSorted { entries: all.into_iter(), error }
     }
 }
 
@@ -2322,26 +2452,41 @@ the handle borrowed until the iterator goes out of scope, even when it is
 no longer used.
 */
 #[derive(Debug)]
-pub struct DirHandleIterSorted<'handle>(vec::IntoIter<EntryExt<'handle>>);
+pub struct DirHandleIterSorted<'handle> {
+    entries: vec::IntoIter<EntryExt<'handle>>,
+    /// the `readdir` error that cut the listing short, if one did
+    error: Option<Errno>,
+}
+
+impl DirHandleIterSorted<'_> {
+    /**
+    The `readdir` error that ended the listing early, if any: the
+    entries this iterator yields are then only those read before it.
+    Known from the start, as the directory is read in `iter_sorted()`.
+    */
+    pub fn error(&self) -> Option<Errno> {
+        self.error
+    }
+}
 
 impl<'handle> Iterator for DirHandleIterSorted<'handle> {
     type Item = EntryExt<'handle>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
+        self.entries.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        self.entries.size_hint()
     }
 }
 
 impl<'handle> DoubleEndedIterator for DirHandleIterSorted<'handle> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back()
+        self.entries.next_back()
     }
 }
 
@@ -2684,7 +2829,18 @@ fn get_dir_handle(path: &Path) -> io::Result<Dir> {
     Ok(Dir::open(path, flags, Mode::empty())?)
 }
 
-/// `openat2` of `path` relative to `dirfd`. `O_CLOEXEC` is always added so the fd does not leak across `exec`.
+/**
+`openat2` of `path` relative to `dirfd`. `O_CLOEXEC` is always added so
+the fd does not leak across `exec`.
+
+With `RESOLVE_BENEATH` the kernel answers `EAGAIN` when a `..` is walked
+(in `path`, or in the target of a symlink on the way) while a rename or
+a mount happens anywhere on the system, as it cannot tell then whether
+the walk stayed beneath `dirfd`: nothing is wrong with the entry, and
+openat2(2) leaves the retry to the caller. So the open is tried again,
+[OPEN_RETRIES] times at most - under a steady stream of renames one
+attempt in twenty fails, which that many in a row do not.
+*/
 fn openat_how<Fd: AsFd, P: ?Sized + NixPath>(
     dirfd: Fd,
     path: &P,
@@ -2692,7 +2848,14 @@ fn openat_how<Fd: AsFd, P: ?Sized + NixPath>(
     resolve: ResolveFlag,
 ) -> io::Result<OwnedFd> {
     let open_how: OpenHow = OpenHow::new().flags(flags | OFlag::O_CLOEXEC).resolve(resolve);
-    Ok(openat2(dirfd, path, open_how)?)
+    let dirfd: BorrowedFd<'_> = dirfd.as_fd();
+    let mut tries: usize = 0;
+    loop {
+        match openat2(dirfd, path, open_how) {
+            Err(Errno::EAGAIN) if tries < OPEN_RETRIES => tries += 1,
+            res => return Ok(res?),
+        }
+    }
 }
 
 /**
@@ -2940,12 +3103,16 @@ pub fn fstatx<Fd: AsFd>(fd: Fd, mask: u32) -> io::Result<libc::statx> {
 a symlink (the link itself is described): the `statx` counterpart of
 `fstatat` with `AT_SYMLINK_NOFOLLOW`. See [fstatx] for `mask` and the
 result.
+
+`name` is a single entry name, not a path (see [DirHandle::lookup]):
+`statx` has no `RESOLVE_BENEATH`, so a path would be resolved like any
+other - an absolute one without regard to `dirfd`, a `..` out of it, a
+symlink in an inner component followed. `InvalidInput` for anything but
+a name; [fstatx] describes `dirfd` itself.
 */
 pub fn statx_at<Fd: AsFd, P: ?Sized + NixPath>(dirfd: Fd, name: &P, mask: u32) -> io::Result<libc::statx> {
     let fd: RawFd = dirfd.as_fd().as_raw_fd();
-    let res: io::Result<libc::statx> =
-        name.with_nix_path(|name: &CStr| statx_raw(fd, name, libc::AT_SYMLINK_NOFOLLOW, mask))?;
-    res
+    with_entry_name(name, |name: &CStr| statx_raw(fd, name, libc::AT_SYMLINK_NOFOLLOW, mask))
 }
 
 /**
@@ -2974,18 +3141,24 @@ fn statx_raw(dirfd: RawFd, path: &CStr, flags: libc::c_int, mask: u32) -> io::Re
 }
 
 /**
-Heap footprint of glibc's stream for a just-opened directory: the header
+glibc: heap footprint of the stream for a just-opened directory: the header
 plus the `getdents` buffer, which `opendir` / `fdopendir` size from the
 directory's `st_blksize`. Called right after the open, so our `fstat`
 sees what glibc's own one did. Falls back to the 32 KiB minimum if the
 `fstat` fails.
 */
-#[cfg(feature = "size_of")]
+#[cfg(all(feature = "size_of", not(target_env = "musl")))]
 fn dir_stream_heap(dir: &Dir) -> usize {
     let buf: usize = fstat(dir).map_or(DIR_STREAM_BUF_MIN, |st: libc::stat| {
         (st.st_blksize as usize).clamp(DIR_STREAM_BUF_MIN, DIR_STREAM_BUF_MAX)
     });
     DIR_STREAM_HEADER + buf
+}
+
+/// Heap footprint of musl's stream: a constant (see [DIR_STREAM_MUSL]), no `fstat`.
+#[cfg(all(feature = "size_of", target_env = "musl"))]
+fn dir_stream_heap(_dir: &Dir) -> usize {
+    DIR_STREAM_MUSL
 }
 
 /// Open a file and return its handle.
@@ -3444,6 +3617,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn state_changed_fast_ctime_catches_an_mtime_put_back() {
+        /*
+        What the ctime half of the stamp is for: an entry is added and the
+        directory's mtime set back to exactly the stamped one. Only the
+        ctime, which the caller cannot set, has moved then.
+        */
+        let dir: PathBuf = std::env::temp_dir()
+            .join(format!("dirhandle-unit-{}-ctime", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1"), b"1").unwrap();
+
+        let mut h = DirHandle::new(&dir).unwrap();
+        assert!(!h.state_changed_fast().unwrap(), "baseline");
+        let stamp: DirStamp = h.state.stamp.unwrap();
+        // settle the baseline, as two seconds of waiting would
+        let far_future = TimeSinceEpoch::new_from(TimeSinceEpoch::new().get() + 1e6);
+        h.state.when = Some(far_future);
+        assert!(!h.state_changed_fast().unwrap(), "settled and untouched");
+
+        // the ctime must not land in the stamp's own granule
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("f2"), b"2").unwrap();
+        let back = libc::timespec { tv_sec: stamp.mtime.0, tv_nsec: stamp.mtime.1 };
+        let times: [libc::timespec; 2] = [back, back];
+        assert_eq!(unsafe { libc::futimens(h.as_raw_fd(), times.as_ptr()) }, 0);
+        let now: DirStamp = DirStamp::from(&h.stat().unwrap());
+        assert_eq!(now.mtime, stamp.mtime, "the mtime is the stamped one again");
+        assert_ne!(now.ctime, stamp.ctime, "the ctime is not");
+        assert!(h.state_changed_fast().unwrap(), "the ctime must force the full check");
+        assert_eq!(h.state.files, 2);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_when_is_the_start_of_the_pass() {
+        let mut h = DirHandle::new(std::env::temp_dir()).unwrap();
+        let mut it: DirHandleIter = h.iter();
+        let built: f64 = TimeSinceEpoch::new().get();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = it.by_ref().count();
+        assert!(it.error().is_none());
+        drop(it);
+        let when: f64 = h.state.when.expect("a complete pass finalizes").get();
+        assert!(when <= built, "when {when} must not be later than the pass start {built}");
+        // and the explicit pass likewise
+        let before: f64 = TimeSinceEpoch::new().get();
+        let state: DirectoryState = h.state_current().unwrap();
+        let when: f64 = state.when.unwrap().get();
+        assert!(when >= before && when <= TimeSinceEpoch::new().get());
+    }
+
+    #[test]
+    fn state_changed_fast_does_not_trust_procfs_stamps() {
+        /*
+        A directory of procfs: entries come and go, its timestamps stand
+        still. The threads of this process, as a thread id is not handed
+        out again soon - the other tests open and close fds meanwhile,
+        and a number freed and taken again would leave `fd/` as it was.
+        */
+        let Ok(mut h) = DirHandle::new("/proc/self/task") else { return };
+        assert!(!h.state_changed_fast().unwrap(), "baseline");
+        assert!(h.state.stamp.is_some());
+        let far_future = TimeSinceEpoch::new_from(TimeSinceEpoch::new().get() + 1e6);
+        h.state.when = Some(far_future);
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let extra = std::thread::spawn(move || held.recv());
+        let now: DirStamp = DirStamp::from(&h.stat().unwrap());
+        // (a procfs that does move them would have nothing to show)
+        if Some(now) == h.state.stamp {
+            assert!(h.state_changed_fast().unwrap(), "a new thread must be seen");
+            assert_eq!(h.stamps, Some(false));
+        }
+        drop(hold);
+        let _ = extra.join();
+
+        // an ordinary directory is trusted
+        let mut h = DirHandle::new(std::env::temp_dir()).unwrap();
+        assert!(h.stamps_follow_entries());
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn directory_state_serde_round_trip() {
@@ -3455,7 +3712,9 @@ mod tests {
         assert!(!json.contains("stamp"), "the stamp must not travel: {json}");
         let back: DirectoryState = serde_json::from_str(&json).unwrap();
         assert_eq!(back, state, "content fields round-trip");
-        assert_eq!(back.when().map(|t| t.get()), state.when().map(|t| t.get()));
+        // (serde_json reads an f64 back to within one ulp unless built with `float_roundtrip`)
+        let (was, is): (f64, f64) = (state.when().unwrap().get(), back.when().unwrap().get());
+        assert!((was - is).abs() < 1e-6, "when: {was} became {is}");
         assert!(back.stamp.is_none(), "a deserialized state starts without a stamp");
         // StateChange too, with its delta
         let change: StateChange = StateChange::FileNum(-3);
@@ -3463,7 +3722,16 @@ mod tests {
         assert_eq!(serde_json::from_str::<StateChange>(&json).unwrap(), change);
     }
 
-    #[cfg(feature = "size_of")]
+    #[cfg(all(feature = "size_of", target_env = "musl"))]
+    #[test]
+    fn size_of_counts_musl_dir_stream() {
+        let h = DirHandle::new(std::env::temp_dir()).unwrap();
+        let total = h.size_of();
+        assert_eq!(total.total_bytes(), size_of::<DirHandle>() + DIR_STREAM_MUSL);
+        assert_eq!(total.distinct_allocations(), 1);
+    }
+
+    #[cfg(all(feature = "size_of", not(target_env = "musl")))]
     #[test]
     fn size_of_counts_the_actual_dir_stream_buffer() {
         // glibc sizes the buffer from st_blksize, clamped to 32 KiB .. 1 MiB

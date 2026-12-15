@@ -254,19 +254,24 @@ fn iteration_basics() {
     `h` borrowed until it is dropped - shadowing alone does not end that, so
     the pairs are dropped explicitly before `h` is used again.
     */
-    let (d, f) = h.entries(true, true);
+    let (d, f) = h.try_entries(true, true).unwrap();
     assert_eq!((d.len(), f.len()), (2, 2));
     drop((d, f));
-    let (d, f) = h.entries(true, false);
+    let (d, f) = h.try_entries(true, false).unwrap();
     assert_eq!((d.len(), f.len()), (2, 0));
     drop((d, f));
-    let (d, f) = h.entries(false, true);
+    let (d, f) = h.try_entries(false, true).unwrap();
     assert_eq!((d.len(), f.len()), (0, 2));
+    drop((d, f));
+    let (d, f) = h.try_entries_sorted().unwrap();
+    assert_eq!(d.iter().map(|e| e.name()).collect::<Vec<_>>(), ["adir", "zdir"]);
+    assert_eq!(f.iter().map(|e| e.name()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
     drop((d, f));
 
     // iter_sorted() is a plain vec iterator: unused, it does not hold `h`
     let it = h.iter_sorted();
     assert_eq!(it.len(), 4);
+    assert_eq!(it.error(), None);
     // ... and double-ended: files from the back, dirs from the front
     let mut it = h.iter_sorted();
     assert_eq!(it.next_back().unwrap().name(), "b.txt");
@@ -291,7 +296,7 @@ fn iteration_basics() {
 
     // for_each operates on the raw stream, including `.` and `..`
     let mut raw_count: usize = 0;
-    h.for_each(|_| raw_count += 1);
+    h.for_each(|_| raw_count += 1).unwrap();
     assert_eq!(raw_count, 6, "4 entries + . + ..");
 }
 
@@ -307,7 +312,7 @@ fn untracked_iteration() {
 
     // straight readdir order: exactly the raw stream minus `.` and `..`
     let mut raw: Vec<Vec<u8>> = Vec::new();
-    h.for_each(|e| raw.push(e.file_name().to_bytes().to_vec()));
+    h.for_each(|e| raw.push(e.file_name().to_bytes().to_vec())).unwrap();
     raw.retain(|n| n.as_slice() != b"." && n.as_slice() != b"..");
     let untracked: Vec<Vec<u8>> = h.iter_untracked().map(|e| e.name_as_bytes().to_vec()).collect();
     assert_eq!(untracked, raw, "iter_untracked must yield readdir order");
@@ -366,6 +371,18 @@ fn readdir_error_ends_pass_without_finalizing() {
     assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
     assert!(h.state_changed().is_err());
     assert_eq!(h.state(), &DirectoryState::default(), "baseline must stay untouched");
+
+    // the collecting forms do not hand out a partial listing as the directory
+    let err = h.try_entries(true, true).map(drop).expect_err("try_entries()");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+    let err = h.try_entries_sorted().map(drop).expect_err("try_entries_sorted()");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+    let sorted = h.iter_sorted();
+    assert_eq!(sorted.error().map(|e| e as i32), Some(libc::ENOTDIR));
+    assert_eq!(sorted.len(), 0);
+    let mut seen: usize = 0;
+    let err = h.for_each(|_| seen += 1).expect_err("for_each()");
+    assert_eq!((err.raw_os_error(), seen), (Some(libc::ENOTDIR), 0), "{err}");
 }
 
 /* ############################ ENTRY IDENTITY ############################# */
@@ -496,7 +513,9 @@ fn state_changed_fast_lifecycle() {
     let rc: i32 =
         unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
     assert_eq!(rc, 0, "utimensat failed");
-    assert!(h.state_changed_fast().unwrap(), "ctime guard must catch backdated mtime");
+    // (what the ctime half of the stamp is for has a unit test of its own:
+    // here the mtime differs from the stamped one whatever the ctime says)
+    assert!(h.state_changed_fast().unwrap(), "a backdated mtime is a moved stamp");
 }
 
 #[test]
@@ -525,6 +544,8 @@ fn state_when_is_stamped_at_pass_start() {
         assert_eq!(n, 5, "the late file must not have been listed");
     } // clean exhaustion finalizes the state
     assert_ne!(h.state(), &DirectoryState::default(), "state must be populated");
+    // (that `when` is the pass start has a unit test of its own: the late
+    // file moved the timestamps, so this holds wherever `when` is taken)
     assert!(h.state_changed_fast().unwrap(), "mid-pass change must be detected");
 }
 
@@ -738,6 +759,17 @@ fn from_fd_and_dir_stat() {
     let mut h = DirHandle::from_fd(owned).unwrap();
     assert_eq!(h.iter().count(), 1);
 
+    // an fd that was read to its end before lists from the start all the same
+    td.file("g.txt", b"x");
+    let read: fs::File = fs::File::open(td.path()).unwrap();
+    let mut buf: [u8; 4096] = [0; 4096];
+    while unsafe { libc::syscall(libc::SYS_getdents64, read.as_raw_fd(), buf.as_mut_ptr(), buf.len()) } > 0 {}
+    let mut used = DirHandle::from_fd(read.into()).unwrap();
+    assert_eq!(used.iter().count(), 2, "the first pass must be the whole directory");
+    assert_eq!((used.state().dirs(), used.state().files()), (0, 2));
+    assert!(!used.state_changed().unwrap(), "and its state the directory's");
+    fs::remove_file(td.path().join("g.txt")).unwrap();
+
     // a non-directory fd is rejected - and closed, not leaked
     let file: PathBuf = td.path().join("f.txt");
     let file_fd: OwnedFd = fs::File::open(&file).unwrap().into();
@@ -794,7 +826,7 @@ fn try_clone_and_lookup() {
     for bad in ["", ".", "..", "sub/inner", "a/"] {
         assert_eq!(h.lookup(bad).unwrap_err().kind(), ErrorKind::InvalidInput, "{bad:?}");
     }
-    // the same identity as the listed entry
+    // the same identity as the listed entry (but for a mount point: see lookup())
     let listed: EntryExt = twin.iter().find(|l| l.name_as_bytes() == b"plain.txt").unwrap();
     assert_eq!((listed.ino(), listed.file_type()), (e.ino(), e.file_type()));
     assert_eq!(listed.typenum(), e.typenum());
@@ -989,6 +1021,19 @@ fn statx_and_birth_time() {
     assert_eq!(birth_time(&unmasked), None, "not reported, so not given");
     let err = statx_at(&h, c"missing", STATX_WITH_BTIME).expect_err("ENOENT expected");
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
+    // a name, not a path: nothing outside the directory, no symlink on the way
+    fs::create_dir(td.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(".", td.path().join("here")).unwrap();
+    let sub = DirHandle::open_at(&h, c"sub").unwrap();
+    for path in ["/proc/self/status", "../plain.txt", "here/plain.txt", ".", "..", ""] {
+        let err = statx_at(&sub, path, libc::STATX_TYPE).expect_err(path);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{path:?}: {err}");
+        let err = statx_at(&h, path, libc::STATX_TYPE).expect_err(path);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{path:?}: {err}");
+    }
+    drop(sub);
+    fs::remove_dir(td.path().join("sub")).unwrap();
+    fs::remove_file(td.path().join("here")).unwrap();
 
     // of an open file, and the open-and-statx in one
     let (file, st) = open_regular_statx_at(&h, c"plain.txt", STATX_WITH_BTIME).unwrap();
@@ -1009,6 +1054,41 @@ fn statx_and_birth_time() {
     }
     assert_eq!(plain.open_regular_statx(STATX_WITH_BTIME).unwrap().1.stx_size, 10);
     assert!(!plain.is_statted(), "open_regular_statx() does not either");
+}
+
+#[test]
+fn read_through_a_dotdot_link_survives_renames_elsewhere() {
+    /*
+    `RESOLVE_BENEATH` answers EAGAIN when a `..` is walked while anything
+    is renamed anywhere: `read()` of a link whose target holds one must
+    not fail for that.
+    */
+    let td = TestDir::new("eagain");
+    td.subdir("sub");
+    td.file("file", b"x");
+    std::os::unix::fs::symlink("sub/../file", td.path().join("link")).unwrap();
+    let busy: PathBuf = td.subdir("busy");
+    fs::write(busy.join("a"), b"x").unwrap();
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut h = DirHandle::new(td.path()).unwrap();
+    let entries: Vec<EntryExt> = h.iter_untracked().collect();
+    let link: &EntryExt = entries.iter().find(|e| e.name_as_bytes() == b"link").unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                fs::rename(busy.join("a"), busy.join("b")).unwrap();
+                fs::rename(busy.join("b"), busy.join("a")).unwrap();
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        let mut failed: Option<std::io::Error> = None;
+        while failed.is_none() && std::time::Instant::now() < until {
+            failed = link.read().err();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "read() through `sub/../file`: {failed:?}");
+    });
 }
 
 /* ############################ OPEN HANDLES ############################### */

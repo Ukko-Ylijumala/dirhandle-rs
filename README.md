@@ -87,7 +87,7 @@ if handle.state_changed()? {
 }
 ```
 
-`state_changed()` re-scans the directory (`state_changed_fast()` first `fstat`s the directory and skips the re-scan when its mtime/ctime are exactly those recorded by the baseline pass, and were already settled back then); neither subscribes to inotify or similar. See [`doc/design/state-tracking.md`](doc/design/state-tracking.md) for the change-detection model and its lazy-population semantics.
+`state_changed()` re-scans the directory (`state_changed_fast()` first `fstat`s the directory and skips the re-scan when its mtime/ctime are exactly those recorded by the baseline pass, and were already settled back then; not on procfs, sysfs and the like, whose directory timestamps do not follow their entries); neither subscribes to inotify or similar. See [`doc/design/state-tracking.md`](doc/design/state-tracking.md) for the change-detection model and its lazy-population semantics.
 
 ### Manage many handles concurrently
 
