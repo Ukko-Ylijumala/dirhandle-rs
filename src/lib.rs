@@ -10,7 +10,7 @@ use dashmap::{mapref::one::RefMut, DashMap};
 use enhvec::{EnhVec, Sorting};
 use miniutils::{ToDebug, ToDisplay};
 use nix::{
-    dir::{Dir, Entry, Iter, Type},
+    dir::{Entry, Type},
     errno::Errno,
     fcntl::{fcntl, open, openat2, readlinkat, AtFlags, FcntlArg, OFlag, OpenHow, ResolveFlag},
     sys::stat::{fstat, fstatat, mkdirat, Mode},
@@ -18,6 +18,7 @@ use nix::{
     NixPath,
 };
 use std::{
+    cell::Cell,
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
     collections::VecDeque,
     ffi::{CStr, OsStr, OsString},
@@ -25,7 +26,7 @@ use std::{
     fs::{read_link, File, OpenOptions},
     hash::{Hash, Hasher},
     io,
-    iter::{FusedIterator, Peekable},
+    iter::FusedIterator,
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
@@ -53,6 +54,16 @@ pub const STATX_WITH_BTIME: u32 = libc::STATX_BASIC_STATS | libc::STATX_BTIME;
 const DOT1: &[u8] = b".";
 const DOT2: &[u8] = b"..";
 const LOOKAHEAD_BUFFER_SIZE: usize = 64;
+/**
+Size of the buffer one `getdents64` call fills: what glibc's `opendir`
+takes at the least. It holds about a thousand entries with names of
+ordinary length, so all but large directories are read in one call (and
+a second one that says there is no more).
+*/
+const DIR_BUF_SIZE: usize = 32 * 1024;
+/// Offset of `d_name` in the kernel's `struct linux_dirent64`: `d_ino` and
+/// `d_off` (8 bytes each), `d_reclen` (2) and `d_type` (1) come before it.
+const DIRENT_NAME_AT: usize = 19;
 const PROC_FD_PATH: &str = "/proc/self/fd";
 /*
 Flags of the opens relative to a directory fd (`openat_how()` adds
@@ -134,32 +145,6 @@ variant's `Box`) while fitting names of up to 38 bytes inline - UUIDs
 (36) included. Anything longer takes one heap allocation.
 */
 const NAME_INLINE_CAP: usize = 39;
-/*
-Heap footprint of one open directory stream as allocated by glibc's
-`opendir` / `fdopendir` (`sysdeps/posix/opendir.c`): a `struct __dirstream`
-header (fd, lock, allocation / size / offset bookkeeping, ~48 bytes)
-followed by the inline `getdents` buffer of `st_blksize` bytes, clamped to
-32 KiB .. 1 MiB. That size is not a per-filesystem constant - ZFS reports
-up to its 128 KiB recordsize and varies it between directories, NFS often
-reports 1 MiB - so each handle records its own, see `dir_stream_heap()`.
-`nix::dir::Dir` itself is only the `DIR*` and lives inline in [DirHandle];
-`readdir` returns records inside that buffer, and the short-lived `CString`
-name of each nix `Entry` is freed again once `EntryExt::new` has copied it.
-*/
-#[cfg(all(feature = "size_of", not(target_env = "musl")))]
-const DIR_STREAM_HEADER:  usize = 48;
-#[cfg(all(feature = "size_of", not(target_env = "musl")))]
-const DIR_STREAM_BUF_MIN: usize = 32 * 1024;
-#[cfg(all(feature = "size_of", not(target_env = "musl")))]
-const DIR_STREAM_BUF_MAX: usize = 1024 * 1024;
-/**
-musl's `DIR` is one fixed struct: the fd, the positions, a lock and a
-2048-byte `getdents` buffer, whatever the directory's `st_blksize`
-(`src/dirent/__dirent.h`); `malloc_usable_size()` of one is 2072.
-*/
-#[cfg(all(feature = "size_of", target_env = "musl"))]
-const DIR_STREAM_MUSL: usize = 2072;
-
 bitflags! {
     /**
     Flags of [rename_at] (`renameat2(2)`). Our own rather than nix's: nix
@@ -449,7 +434,14 @@ enum EntryName {
 
 impl EntryName {
     fn new(name: &CStr) -> Self {
-        let with_nul: &[u8] = name.to_bytes_with_nul();
+        Self::from_with_nul(name.to_bytes_with_nul())
+    }
+
+    /// A name from its bytes, which must end with their only NUL: those of
+    /// a `CStr`, or of a `getdents64` record up to its first NUL.
+    #[inline]
+    fn from_with_nul(with_nul: &[u8]) -> Self {
+        debug_assert_eq!(with_nul.iter().position(|b: &u8| *b == 0), Some(with_nul.len() - 1));
         if with_nul.len() <= NAME_INLINE_CAP {
             let mut buf: [u8; NAME_INLINE_CAP] = [0; NAME_INLINE_CAP];
             buf[..with_nul.len()].copy_from_slice(with_nul);
@@ -478,9 +470,11 @@ impl EntryName {
     #[inline]
     fn as_cstr(&self) -> &CStr {
         /*
-        SAFETY: `with_nul()` returns exactly the bytes of the `CStr` this
-        name was built from (`new()` copies `to_bytes_with_nul()`), so the
-        slice has no interior NUL and ends with one.
+        SAFETY: `with_nul()` returns exactly the bytes this name was built
+        from: those of a `CStr` (`new()` copies `to_bytes_with_nul()`) or
+        of a directory record up to and including its first NUL
+        (`DirReader::settle()`), so the slice has no interior NUL and
+        ends with one.
         */
         unsafe { CStr::from_bytes_with_nul_unchecked(self.with_nul()) }
     }
@@ -700,11 +694,11 @@ macro_rules! entry_accessors {
 
 /**
 A directory entry, aiming to be closely compatible with the
-[std::fs::DirEntry] API. Built from a [nix::dir::Entry] but does **not**
-keep one: the name (inline when short), the inode and `d_type` are copied
-out at construction. That keeps an entry at ~80 bytes (v0.4 carried the
+[std::fs::DirEntry] API. Built from a record of the directory (or from a
+[nix::dir::Entry]) without keeping it: the name (inline when short), the
+inode and `d_type` are copied out at construction. That keeps an entry at ~80 bytes (v0.4 carried the
 whole 280-byte `dirent`, ~440 bytes in all) and short names off the heap,
-so the lookahead buffer, `Vec` sorts and the `Peekable` slot stay cheap to
+so the lookahead buffer and `Vec` sorts stay cheap to
 move through. `file_name()`, `ino()` and `d_type()` cover what the old
 `Deref<Target = Entry>` exposed.
 
@@ -760,6 +754,18 @@ impl<'h> EntryExt<'h> {
             name: EntryName::new(entry.file_name()),
             ino: entry.ino(),
             d_type: entry.file_type(),
+            dirfd,
+            stat: OnceLock::new(),
+        }
+    }
+
+    /// An entry from a record of the directory `dirfd`, as `getdents64` gave it.
+    #[inline]
+    fn from_record(record: &DirRecord<'_>, dirfd: BorrowedFd<'h>) -> Self {
+        Self {
+            name: EntryName::from_with_nul(record.name),
+            ino: record.ino,
+            d_type: d_type_of(record.d_type),
             dirfd,
             stat: OnceLock::new(),
         }
@@ -1455,14 +1461,16 @@ impl Display for DirectoryState {
 type EntryVec<'h> = EnhVec<EntryExt<'h>>;
 
 /**
-An open handle to a directory, internally a [nix::dir::Dir] object. The aim
+An open handle to a directory: its file descriptor, read with
+`getdents64` directly - no libc `DIR` stream, so a handle owns no heap,
+and an open, a listing and the close are four syscalls. The aim
 is to be somewhat compatible with the [std::fs::ReadDir] API, with the
 following notable differences / enhancements:
 
 - `iter_sorted()` sorts the returned entries alphabetically
-- `iter()` rewinds after finishing, so it can be called multiple times
+- `iter()` can be called multiple times: each pass starts at the beginning
 - `path()` returns the canonicalized path of the directory
-  (relies on procfs being available and the inner Dir being open)
+  (relies on procfs being available)
 - change detection in the directory (or parts therein) is facilitated by:
   - numbers of directories and files are cached
   - (stable) hashes of directory and file entries are cached
@@ -1471,23 +1479,25 @@ NOTE: the counts and hashes are updated when the directory is iterated for
 the first time, or when asked for explicitly, but they are **not** updated
 automatically if the directory is changed externally.
 
-NOTE: the [DirHandle] object is not thread-safe and it is not intended
-to be shared between threads, see the following `readdir` manual:
-https://www.gnu.org/software/libc/manual/html_node/Reading_002fClosing-Directory.html
-
-Future versions of POSIX are likely to obsolete `readdir_r` and specify that it's
-unsafe to call `readdir` simultaneously from multiple threads.
+NOTE: listing takes `&mut self`, as the read position belongs to the fd:
+two passes over one handle at once would read past each other. What
+takes `&self` (the stats, the opens and the mutators beneath it) works
+on the fd alone and may be shared.
 */
-#[derive(Debug, Eq)]
+#[derive(Debug)]
 pub struct DirHandle {
-    inner: Dir,
+    fd: OwnedFd,
     state: DirectoryState,
     /// whether this filesystem's directory timestamps follow its entries:
     /// asked once, by the first `state_changed_fast()` (see [STAMPLESS_FS])
     stamps: Option<bool>,
-    /// heap bytes of libc's DIR stream, sized at open (see `dir_stream_heap()`)
-    #[cfg(feature = "size_of")]
-    stream_heap: usize,
+    /**
+    Whether the fd's read position may be off the start of the directory:
+    set by the first read of every pass, so that the next pass rewinds
+    (one `lseek`) before it reads. A handle that is listed once never
+    pays for a rewind.
+    */
+    moved: bool,
 }
 
 impl DirHandle {
@@ -1495,7 +1505,7 @@ impl DirHandle {
     /// `PathBuf`, `&OsStr`) and return its handle object.
     #[instrument(level = "trace", skip(path), fields(path = ?path.as_ref()))]
     pub fn new<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        Ok(Self::from_dir(get_dir_handle(path.as_ref())?))
+        Ok(Self::from_dir_fd(get_dir_handle(path.as_ref())?))
     }
 
     /**
@@ -1510,12 +1520,7 @@ impl DirHandle {
     nothing else reads.
     */
     pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
-        /*
-        nix's `Dir::from_fd` gives up ownership (`into_raw_fd()`) before it
-        calls `fdopendir`, so an fd that `fdopendir` rejects is leaked. Screen
-        for glibc's rejection reasons while we still own the fd - the early
-        returns drop, and thereby close, it. Only an ENOMEM can still leak.
-        */
+        // the early returns drop, and thereby close, the fd
         if !EntryType(fstat(&fd)?.st_mode).is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
@@ -1526,16 +1531,23 @@ impl DirHandle {
         The fd comes with the read position of its open file description,
         which whoever had it before (or a `dup` of it) may have moved: the
         first pass would start from there, end cleanly, and be finalised as
-        the directory's state. Our own opens are fresh and skip this.
+        the directory's state. So that pass rewinds like a second one. Our
+        own opens are fresh and do not.
         */
-        lseek(&fd, 0, Whence::SeekSet)?;
-        Self::from_dir_fd(fd)
+        let mut handle: Self = Self::from_dir_fd(fd);
+        handle.moved = true;
+        Ok(handle)
     }
 
-    /// `from_fd()` without the pre-checks, for fds we opened ourselves with
-    /// `O_DIRECTORY` and without `O_PATH`, which `fdopendir` cannot reject.
-    fn from_dir_fd(fd: OwnedFd) -> io::Result<Self> {
-        Ok(Self::from_dir(Dir::from_fd(fd)?))
+    /// Wrap a directory fd we opened ourselves, with `O_DIRECTORY` and
+    /// without `O_PATH`: listable, and at its start. Every constructor ends up here.
+    fn from_dir_fd(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            state: DirectoryState::default(),
+            stamps: None,
+            moved: false,
+        }
     }
 
     /**
@@ -1550,7 +1562,7 @@ impl DirHandle {
     hand, only its directory and its name.
     */
     pub fn open_at<Fd: AsFd, P: ?Sized + NixPath>(dirfd: Fd, name: &P) -> io::Result<Self> {
-        Self::from_dir_fd(openat_how(dirfd, name, DIR_OPEN_FLAGS, RESOLVE_NO_LINKS)?)
+        Ok(Self::from_dir_fd(openat_how(dirfd, name, DIR_OPEN_FLAGS, RESOLVE_NO_LINKS)?))
     }
 
     /**
@@ -1579,8 +1591,8 @@ impl DirHandle {
     /**
     A second, independent handle on this directory: `.` reopened through
     `openat2` ([DirHandle::open_at]), not a `dup` - a duplicated fd
-    shares the open file description and with it the stream position, so
-    two `DIR` streams on one would read past each other. The new handle
+    shares the open file description and with it the read position, so
+    two listings on one would read past each other. The new handle
     has its own fd, its own position and an empty [DirectoryState]: for
     another thread, or for a listing while this handle's entries are
     still borrowed. Needs read permission on the directory, as `new()`.
@@ -1608,7 +1620,7 @@ impl DirHandle {
     an empty name or one with a `/` fail with `InvalidInput`.
     */
     pub fn lookup<P: ?Sized + NixPath>(&self, name: &P) -> io::Result<EntryExt<'_>> {
-        let dirfd: BorrowedFd<'_> = self.inner.as_fd();
+        let dirfd: BorrowedFd<'_> = self.fd.as_fd();
         with_entry_name(name, |name: &CStr| {
             let st: libc::stat = fstatat(dirfd, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
             Ok(EntryExt {
@@ -1656,20 +1668,9 @@ impl DirHandle {
         rename_at(self, name, new_dirfd, new_name, flags)
     }
 
-    /// Wrap a freshly opened [Dir]; every constructor ends up here.
-    fn from_dir(inner: Dir) -> Self {
-        Self {
-            #[cfg(feature = "size_of")]
-            stream_heap: dir_stream_heap(&inner),
-            inner,
-            state: DirectoryState::default(),
-            stamps: None,
-        }
-    }
-
     /// Our file descriptor as a [DirFd] object.
     pub fn fd(&self) -> DirFd {
-        self.inner.as_raw_fd().into()
+        self.fd.as_raw_fd().into()
     }
 
     /**
@@ -1679,7 +1680,7 @@ impl DirHandle {
     the handle itself stays open and iterable (as empty).
     */
     pub fn path(&self) -> io::Result<PathBuf> {
-        proc_fd_path(self.inner.as_raw_fd())
+        proc_fd_path(self.fd.as_raw_fd())
     }
 
     /// Stored state of the directory as a [DirectoryState] object.
@@ -1770,7 +1771,7 @@ impl DirHandle {
             // all-zero is a valid statfs, and the kernel fills it on success
             let mut st: libc::statfs = unsafe { mem::zeroed() };
             // SAFETY: the fd is ours and open, `st` a writable statfs for the call
-            let rc: libc::c_int = unsafe { libc::fstatfs(self.inner.as_raw_fd(), &mut st) };
+            let rc: libc::c_int = unsafe { libc::fstatfs(self.fd.as_raw_fd(), &mut st) };
             // the magic numbers are 32 bits wide, the field's type differs per libc
             rc == 0 && !STAMPLESS_FS.contains(&(st.f_type as u32))
         })
@@ -1778,12 +1779,12 @@ impl DirHandle {
 
     /// `fstat()` the directory itself (not its entries).
     pub fn stat(&self) -> io::Result<libc::stat> {
-        Ok(fstat(&self.inner)?)
+        Ok(fstat(&self.fd)?)
     }
 
     /// `statx(2)` the directory itself (not its entries): see [fstatx].
     pub fn statx(&self, mask: u32) -> io::Result<libc::statx> {
-        fstatx(&self.inner, mask)
+        fstatx(&self.fd, mask)
     }
 
     /**
@@ -1798,39 +1799,45 @@ impl DirHandle {
     }
 
     /**
-    Return the inner [nix::dir::Iter] object and make it `Peekable`.
-
-    NOTE: this iterator will return the special `.` and `..` entries.
+    The directory as `getdents64` gives it: every record as an
+    [EntryExt], the special `.` and `..` included, in the kernel's order,
+    and a read error as the `Err` item that ends the pass.
 
     ## Safety
     There is no memory-safety precondition here: the `&mut self` borrow
-    already guarantees exclusive access to the underlying `DIR*` for the
-    iterator's lifetime, and nix's `Iter` is `Send` for that reason. The
-    `unsafe` marker is a deliberate speed bump - it forces callers to
-    acknowledge that they are bypassing the `.`/`..` filtering, the error
-    stickiness and the state tracking of the safe iterators, and that a
-    `DIR*` stream must never be read from two places at once.
+    already guarantees exclusive access to the fd's read position for the
+    iterator's lifetime. The `unsafe` marker is a deliberate speed bump -
+    it forces callers to acknowledge that they are bypassing the
+    `.`/`..` filtering and the state tracking of the safe iterators.
+    (Up to 0.7 this returned nix's `Peekable<Iter>` over a libc `DIR`
+    stream, which the handle no longer has.)
     */
-    pub unsafe fn raw_iter<'handle>(&'handle mut self) -> Peekable<Iter<'handle>> {
-        self.inner.iter().peekable()
+    pub unsafe fn raw_iter<'handle>(&'handle mut self) -> DirRawIter<'handle> {
+        DirRawIter {
+            inner: DirReader::new(self, false),
+            reported: false,
+        }
     }
 
     /**
-    Run a closure on each [nix::dir::Entry]. This allows lower-level but
-    safe access to the inner [nix::dir::Iter] iterator.
+    Run a closure on each record of the directory, as an [EntryExt]:
+    lower-level but safe access to what `raw_iter()` yields. (Up to 0.7
+    the closure took a [nix::dir::Entry]; `file_name()`, `ino()` and
+    `file_type()` read the same on both.)
 
     NOTE: the special `.` and `..` entries will be processed as well.
 
-    Iteration stops at the first `readdir` error, which is returned -
+    Iteration stops at the first read error, which is returned -
     skipping errors would loop forever on a persistently failing stream
     (e.g. `ESTALE`). The entries before it have been passed to `f` by
     then; they are not the whole directory.
     */
-    pub fn for_each<F>(&mut self, mut f: F) -> io::Result<()>
+    pub fn for_each<'handle, F>(&'handle mut self, mut f: F) -> io::Result<()>
     where
-        F: FnMut(&Entry),
+        F: FnMut(&EntryExt<'handle>),
     {
-        for entry in self.inner.iter() {
+        // SAFETY: no precondition (see `raw_iter()`); the dots are wanted here
+        for entry in unsafe { self.raw_iter() } {
             f(&entry?);
         }
         Ok(())
@@ -1839,7 +1846,7 @@ impl DirHandle {
     /**
     This iterator does the following:
     - skips the special `.` and `..` entries
-    - rewinds after finishing
+    - leaves the handle ready for another pass, which starts over
     - maintains a lookahead buffer to preferentially return directory
       entries before other entries (NOTE: not a guarantee)
     - yields entries even when their file type cannot be determined
@@ -1864,7 +1871,7 @@ impl DirHandle {
     for `state()` / `state_changed()`, e.g. a one-shot recursive walk.
 
     Everything else is as in `iter()`: `.` and `..` are skipped, the
-    stream rewinds when the iterator drops, and a `readdir` error ends
+    next pass starts over, and a `readdir` error ends
     the pass (see `DirHandleIter::error()`).
 
     The handle's [DirectoryState] is left untouched; a later `iter()` or
@@ -2031,14 +2038,16 @@ pub fn partition_dirs_first(entries: &mut [EntryExt<'_>]) -> usize {
 impl Hash for DirHandle {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
+        self.fd.as_raw_fd().hash(state);
     }
 }
 
+impl Eq for DirHandle {}
+
 impl PartialEq for DirHandle {
     fn eq(&self, other: &Self) -> bool {
-        // we only need to compare the inner [nix::dir::Dir] objects
-        self.inner == other.inner
+        // two live handles never share an fd, so the number is the identity
+        self.fd.as_raw_fd() == other.fd.as_raw_fd()
     }
 }
 
@@ -2048,40 +2057,357 @@ impl AsRawFd for DirHandle {
     callers must not keep a [RawFd] after the `DirHandle` is dropped.
     */
     fn as_raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
+        self.fd.as_raw_fd()
     }
 }
 
 impl AsFd for DirHandle {
     /// Borrowed for no longer than the handle lives, unlike [AsRawFd::as_raw_fd].
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.inner.as_fd()
+        self.fd.as_fd()
     }
 }
 
 /*
-DirHandle is automatically Send (nix::dir::Dir is explicitly Send, the
-rest of the fields are plain data), so no `unsafe impl` is needed - and
-having one would silently mask a future non-Send field. This assertion
-keeps the requirement checked at compile time: [OpenHandles] shares
-handles across threads and needs `DirHandle: Send`.
+DirHandle is automatically Send and Sync (an owned fd and plain data),
+so no `unsafe impl` is needed - and having one would silently mask a
+future field that is not. These assertions keep the requirements checked
+at compile time: [OpenHandles] moves handles across threads and shares
+them, and so needs both.
+
+INVARIANT behind the Sync: every `&self` method works on the fd alone
+(fstat / fstatat / openat2 / the `*at` mutators / readlink of procfs)
+and none reads or moves its position. A method that lists, or seeks,
+must take `&mut self`: the position belongs to the open file
+description, and two readers of it would each get part of the directory.
 */
 const _: () = {
-    const fn assert_send<T: Send>() {}
-    assert_send::<DirHandle>();
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DirHandle>();
+    assert_send_sync::<OpenHandles>();
 };
 
 #[cfg(feature = "size_of")]
 impl SizeOf for DirHandle {
-    fn size_of_children(&self, context: &mut Context) {
-        /*
-        the only heap child is glibc's directory stream, sized at open; our
-        own fields (the `DIR*` and the DirectoryState) are inline and counted
-        by the caller via `size_of::<DirHandle>()`
-        */
-        context.add(self.stream_heap).add_distinct_allocation();
+    /**
+    Nothing: a handle is its fd and its [DirectoryState], both inline and
+    counted by the caller via `size_of::<DirHandle>()`. The buffer a
+    listing reads into belongs to the pass, not to the handle (see
+    `DirReader`); up to 0.7 a handle carried libc's `DIR` stream, 32 KiB
+    to 1 MiB of heap for as long as it was open.
+    */
+    fn size_of_children(&self, _context: &mut Context) {}
+}
+
+/* ######################################################################### */
+
+/**
+One record of a `getdents64` buffer, borrowed from it: the kernel's
+`struct linux_dirent64` without its `d_off` and `d_reclen`.
+*/
+#[derive(Debug, Clone, Copy)]
+struct DirRecord<'b> {
+    /// the name with its trailing NUL, which is its only one
+    name: &'b [u8],
+    ino: u64,
+    /// the kernel's `DT_*` value
+    d_type: u8,
+}
+
+/**
+The reader of one pass over a directory fd: `getdents64` into a buffer,
+and a cursor over the records in it. It replaces libc's `DIR` stream and
+nix's iterator over that (up to 0.7), which cost three more syscalls per
+directory (`fdopendir` asks `fstat` and `fcntl` twice), a buffer of
+`st_blksize` allocated at every open, and an allocated `CString` per
+entry.
+
+- The buffer belongs to the pass, not to the handle: taken at the first
+  read, given back when the directory has been read to its end, when the
+  read fails, or when the reader drops. It comes from a spare one kept
+  per thread ([SPARE_BUF]), so a walker that lists one directory after
+  another allocates once per thread.
+- The current record is looked at in place (`settle()` / `record()`),
+  which is the one-entry lookahead `DirHandleIter` needs to prefer
+  directories; nothing is copied until an [EntryExt] is built.
+- The first read of a pass rewinds the fd if an earlier pass (or the
+  previous owner of the fd) may have moved it: see `DirHandle::moved`.
+- A failing read ends the pass and stays in `ended`, so that the error
+  is reported for as long as the reader lives and the syscall is not
+  issued again (a persistent `ESTALE` or `EIO` would otherwise spin).
+*/
+#[derive(Debug)]
+struct DirReader<'h> {
+    fd: BorrowedFd<'h>,
+    /// the handle's flag: see `DirHandle::moved`
+    moved: &'h mut bool,
+    /// the `getdents64` buffer while the pass has unread records, or may get more
+    buf: Option<Box<[u8]>>,
+    /// offset of the current record in `buf`
+    pos: usize,
+    /// end of the records in `buf`
+    end: usize,
+    /// length of the settled record at `pos` and of its name with the NUL; `(0, 0)`: none settled
+    cur: (usize, usize),
+    /// set once the pass is over: `Some(None)` at the end of the directory,
+    /// `Some(Some(errno))` after a failed read
+    ended: Option<Option<Errno>>,
+    /// pass over `.` and `..` without showing them
+    skip_dots: bool,
+}
+
+thread_local! {
+    /// One spare `getdents64` buffer per thread: see [DirReader].
+    static SPARE_BUF: Cell<Option<Box<[u8]>>> = const { Cell::new(None) };
+}
+
+impl<'h> DirReader<'h> {
+    /// A reader for one pass over `handle`. Nothing is read (or rewound) yet.
+    fn new(handle: &'h mut DirHandle, skip_dots: bool) -> Self {
+        Self::of(&handle.fd, &mut handle.moved, skip_dots)
+    }
+
+    /// `new()` for a caller that borrows the handle's other fields too.
+    fn of(fd: &'h OwnedFd, moved: &'h mut bool, skip_dots: bool) -> Self {
+        Self {
+            fd: fd.as_fd(),
+            moved,
+            buf: None,
+            pos: 0,
+            end: 0,
+            cur: (0, 0),
+            ended: None,
+            skip_dots,
+        }
+    }
+
+    /// The read error that ended this pass, if one did.
+    #[inline]
+    fn error(&self) -> Option<Errno> {
+        self.ended.flatten()
+    }
+
+    /// End the pass: at the end of the directory (`None`) or with an error.
+    fn end_with(&mut self, error: Option<Errno>) {
+        self.ended = Some(error);
+        (self.pos, self.end, self.cur) = (0, 0, (0, 0));
+        self.release();
+    }
+
+    /// Hand the buffer back for the thread's next pass.
+    fn release(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            // (a thread that is shutting down has no slot any more: the buffer just drops)
+            let _ = SPARE_BUF.try_with(|spare: &Cell<Option<Box<[u8]>>>| spare.set(Some(buf)));
+        }
+    }
+
+    /// Read the next batch of records into the buffer, or end the pass.
+    #[cold]
+    fn fill(&mut self) {
+        if self.buf.is_none() {
+            // the first read of this pass
+            if *self.moved {
+                if let Err(errno) = lseek(self.fd, 0, Whence::SeekSet) {
+                    return self.end_with(Some(errno));
+                }
+            }
+            *self.moved = true;
+            let spare: Option<Box<[u8]>> = SPARE_BUF.try_with(Cell::take).ok().flatten();
+            self.buf = Some(spare.unwrap_or_else(|| vec![0; DIR_BUF_SIZE].into_boxed_slice()));
+        }
+        let buf: &mut [u8] = self.buf.as_deref_mut().expect("set above");
+        let read: usize = loop {
+            /*
+            SAFETY: `buf` is ours and writable for `buf.len()` bytes, the fd
+            borrowed for the call. The raw syscall: libc has no wrapper for
+            it on musl, and glibc's exists since 2.30 only.
+            */
+            let rc: libc::c_long = unsafe {
+                libc::syscall(libc::SYS_getdents64, self.fd.as_raw_fd(), buf.as_mut_ptr(), buf.len())
+            };
+            match rc {
+                n if n >= 0 => break n as usize,
+                _ => match Errno::last() {
+                    Errno::EINTR => continue,
+                    errno => return self.end_with(Some(errno)),
+                },
+            }
+        };
+        match read {
+            0 => self.end_with(None),
+            n => (self.pos, self.end, self.cur) = (0, n.min(buf.len()), (0, 0)),
+        }
+    }
+
+    /**
+    Settle on the next record to hand out, reading more as needed and
+    passing over the dots when asked to: `true` if `record()` has one,
+    `false` once the pass is over (see `error()` for how it ended). The
+    record stays the current one until `advance()`.
+
+    Every record is checked against the bytes that were read before it
+    is trusted - its length, and that its name ends within it - so the
+    rest of the code slices without `unsafe`; a record that fails the
+    check (no kernel filesystem makes one; a FUSE server could) ends the
+    pass with `EIO`.
+    */
+    #[inline]
+    fn settle(&mut self) -> bool {
+        loop {
+            if self.cur.0 != 0 {
+                return true;
+            }
+            if self.pos >= self.end {
+                if self.ended.is_some() {
+                    return false;
+                }
+                self.fill();
+                continue;
+            }
+            let Some(buf) = self.buf.as_deref() else { return false };
+            let rest: &[u8] = &buf[self.pos..self.end];
+            let reclen: usize = match rest.get(16..18) {
+                Some(len) => usize::from(u16::from_ne_bytes([len[0], len[1]])),
+                None => 0,
+            };
+            let name_len: Option<usize> = match rest.get(..reclen) {
+                Some(record) if reclen > DIRENT_NAME_AT => record_name_len(record),
+                _ => None,
+            };
+            let Some(name_len) = name_len else {
+                self.end_with(Some(Errno::EIO));
+                return false;
+            };
+            if self.skip_dots && matches!(&rest[DIRENT_NAME_AT..DIRENT_NAME_AT + name_len], DOT1 | DOT2) {
+                self.pos += reclen;
+                continue;
+            }
+            self.cur = (reclen, name_len + 1);
+            return true;
+        }
+    }
+
+    /// The record `settle()` settled on. Must follow a `settle()` that returned `true`.
+    #[inline]
+    fn record(&self) -> DirRecord<'_> {
+        debug_assert!(self.cur.0 != 0, "record() without a settled record");
+        let buf: &[u8] = self.buf.as_deref().unwrap_or_default();
+        let rec: &[u8] = &buf[self.pos..self.pos + self.cur.0];
+        DirRecord {
+            name: &rec[DIRENT_NAME_AT..DIRENT_NAME_AT + self.cur.1],
+            ino: u64::from_ne_bytes(rec[..8].try_into().expect("8 bytes")),
+            d_type: rec[18],
+        }
+    }
+
+    /// Step past the settled record.
+    #[inline]
+    fn advance(&mut self) {
+        self.pos += self.cur.0;
+        self.cur = (0, 0);
+    }
+
+    /// The next record as an [EntryExt], or `None` once the pass is over.
+    #[inline]
+    fn next_entry(&mut self) -> Option<EntryExt<'h>> {
+        if !self.settle() {
+            return None;
+        }
+        let entry: EntryExt<'h> = EntryExt::from_record(&self.record(), self.fd);
+        self.advance();
+        Some(entry)
     }
 }
+
+impl Drop for DirReader<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/**
+Length of the name in a directory record (all of it, longer than the
+header before the name): the offset of the first NUL from `d_name` on,
+`None` if there is none. This runs once per entry listed, so it looks
+at eight bytes at a time: a record is a multiple of eight bytes long
+with its name at offset 19, so the words from offset 16 on cover the
+name exactly once the three header bytes in the first of them
+(`d_reclen`, `d_type`) are masked out. A word holds a zero byte where
+`(w - 0x01..01) & !w & 0x80..80` is not zero, and the lowest bit set in
+that is in the first such byte. A record of another length (which the
+kernel does not make) has its last bytes looked at one by one.
+*/
+#[inline]
+fn record_name_len(record: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // the bytes at 16, 17 and 18 of a little-endian word
+    const HEADER: u64 = 0x00ff_ffff;
+    let mut at: usize = 16;
+    let (words, tail): (&[[u8; 8]], &[u8]) = record[at..].as_chunks::<8>();
+    for word in words {
+        let mut w: u64 = u64::from_le_bytes(*word);
+        if at == 16 {
+            w |= HEADER;
+        }
+        let zeros: u64 = w.wrapping_sub(LOW) & !w & HIGH;
+        if zeros != 0 {
+            return Some(at + (zeros.trailing_zeros() / 8) as usize - DIRENT_NAME_AT);
+        }
+        at += 8;
+    }
+    (at.max(DIRENT_NAME_AT)..at + tail.len())
+        .find(|i: &usize| record[*i] == 0)
+        .map(|i: usize| i - DIRENT_NAME_AT)
+}
+
+/// The `d_type` of a directory record as nix's [Type]; `None` for
+/// `DT_UNKNOWN` (and for a value the kernel does not define).
+#[inline]
+fn d_type_of(d_type: u8) -> Option<Type> {
+    match d_type {
+        libc::DT_FIFO => Some(Type::Fifo),
+        libc::DT_CHR => Some(Type::CharacterDevice),
+        libc::DT_DIR => Some(Type::Directory),
+        libc::DT_BLK => Some(Type::BlockDevice),
+        libc::DT_REG => Some(Type::File),
+        libc::DT_LNK => Some(Type::Symlink),
+        libc::DT_SOCK => Some(Type::Socket),
+        _ => None,
+    }
+}
+
+/**
+The return type of [DirHandle::raw_iter]: every record of the directory
+as an [EntryExt], `.` and `..` included. A read error is yielded once,
+as the last item.
+*/
+#[derive(Debug)]
+pub struct DirRawIter<'handle> {
+    inner: DirReader<'handle>,
+    /// the error has been yielded
+    reported: bool,
+}
+
+impl<'handle> Iterator for DirRawIter<'handle> {
+    type Item = Result<EntryExt<'handle>, Errno>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.inner.next_entry() {
+            return Some(Ok(entry));
+        }
+        match self.inner.error() {
+            Some(errno) if !self.reported => {
+                self.reported = true;
+                Some(Err(errno))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl FusedIterator for DirRawIter<'_> {}
 
 /* ######################################################################### */
 
@@ -2182,8 +2508,7 @@ impl<T> Deref for BufDeque<T> {
 /// The return type of [DirHandle::iter]
 #[derive(Debug)]
 pub struct DirHandleIter<'handle> {
-    inner: Peekable<Iter<'handle>>,
-    dirfd: BorrowedFd<'handle>,
+    inner: DirReader<'handle>,
     buf: BufDeque<EntryExt<'handle>>,
     state: &'handle mut DirectoryState,
     stat: bool,
@@ -2222,21 +2547,10 @@ impl<'handle> DirHandleIter<'handle> {
     /// Like `new()`, but with explicit control over whether this pass
     /// finalizes the [DirectoryState] of the parent handle.
     fn with_update(handle: &'handle mut DirHandle, stat: bool, update: bool) -> Self {
-        let raw_fd: RawFd = handle.inner.as_raw_fd();
-        /*
-        SAFETY: the `&'handle mut DirHandle` borrow keeps `handle.inner`
-        (a `nix::dir::Dir`) alive for `'handle`. The Dir owns the underlying
-        fd and only closes it on drop, so the fd is valid for at least
-        `'handle`. The `state: &'handle mut ...` field below extends the
-        mut borrow for the whole iterator lifetime, which transitively
-        keeps the Dir alive.
-        */
-        let dirfd: BorrowedFd<'handle> = unsafe { BorrowedFd::borrow_raw(raw_fd) };
         // only a finalizing pass needs the stamp (one fstat)
-        let stamp: Option<DirStamp> = if update { DirStamp::of(&handle.inner) } else { None };
+        let stamp: Option<DirStamp> = if update { DirStamp::of(&handle.fd) } else { None };
         Self {
-            dirfd,
-            inner: handle.inner.iter().peekable(),
+            inner: DirReader::of(&handle.fd, &mut handle.moved, true),
             buf: BufDeque::default(),
             state: &mut handle.state,
             stat,
@@ -2255,48 +2569,41 @@ impl<'handle> DirHandleIter<'handle> {
         self
     }
 
-    /// Is the inner iterator done? A sticky `readdir` error (see [next])
-    /// also ends the iteration.
+    /// Is the pass over? A read error ends it too, and stays (see [DirReader]).
     #[inline]
     fn done(&mut self) -> bool {
-        matches!(self.inner.peek(), None | Some(Err(_)))
+        !self.inner.settle()
     }
 
-    /// The `readdir` error that ended this pass early, if any.
+    /**
+    The `readdir` (`getdents64`) error that ended this pass early, if
+    any. Answers from what the pass has seen and reads nothing itself:
+    ask once the iterator has returned `None`.
+    */
     pub fn error(&mut self) -> Option<Errno> {
-        match self.inner.peek() {
-            Some(Err(e)) => Some(*e),
-            _ => None,
-        }
+        self.inner.error()
     }
 
-    /// Did the inner iterator stop early due to a `readdir` error?
+    /// Did the pass stop early due to a read error?
     #[inline]
     fn errored(&mut self) -> bool {
         self.error().is_some()
     }
 
     /**
-    Peek at the next entry in the inner iterator to try to check if it's
-    a directory. This is not a guarantee, as the [nix::dir::Entry] API
-    cannot guarantee that the file type is available. This is due to the
-    type not always being known ([libc::dirent::d_type] may be `DT_UNKNOWN`).
+    Look at the next record to see whether it is a directory, without
+    taking it. `None` when the filesystem does not say (`d_type` is
+    `DT_UNKNOWN`): the entry has to be taken and stat()ed to know. The
+    reader has passed over `.` and `..` by then, so they are never taken
+    for "a directory comes next".
     */
     fn is_next_dir(&mut self) -> Option<bool> {
-        // `as_ref()`: the arms bind borrows of the peeked entry, no copies
-        match self.inner.peek().map(Result::as_ref) {
-            Some(Ok(e)) => {
-                /*
-                `.` and `..` are both directories, but `get_one()` filters
-                them out - treating them as "next dir" here would wrongly
-                defer the current entry only to have the dot skipped.
-                */
-                if matches!(e.file_name().to_bytes(), DOT1 | DOT2) {
-                    return Some(false);
-                }
-                e.file_type().map(|t: Type| t == Type::Directory)
-            }
-            _ => Some(false),
+        if !self.inner.settle() {
+            return Some(false);
+        }
+        match self.inner.record().d_type {
+            libc::DT_UNKNOWN => None,
+            d_type => Some(d_type == libc::DT_DIR),
         }
     }
 
@@ -2316,7 +2623,7 @@ impl<'handle> DirHandleIter<'handle> {
             */
             warn!(target: "DirHandleIter::next",
                 "readdir error ended iteration early (listing incomplete): {:?}",
-                self.inner.peek());
+                self.inner.error());
             return;
         }
         if self.update {
@@ -2329,7 +2636,16 @@ impl<'handle> DirHandleIter<'handle> {
 
     /// Get one entry from the inner iterator.
     fn get_one(&mut self) -> Option<EntryExt<'handle>> {
-        let entry: EntryExt<'handle> = next(&mut self.inner, self.dirfd, self.stat)?;
+        let Some(entry) = self.inner.next_entry() else {
+            if let Some(e) = self.inner.error() {
+                trace!(target: "readdir_err", "readdir failed, ending iteration: {e}");
+            }
+            return None;
+        };
+        if self.stat {
+            entry.stat();
+        }
+        trace!(target: "name", "{:?} : {:?}", entry.name(), entry);
         if self.update {
             // fold the entry's stable digest into the running state hash
             let digest: u64 = entry.xxh3_digest();
@@ -2496,8 +2812,8 @@ impl FusedIterator for DirHandleIterSorted<'_> {}
 
 /**
 Once a pass has ended, `next()` keeps answering `None` without touching
-the stream: the buffer is empty and `done()` is answered by the cached
-end-of-stream (or the sticky error) in the [Peekable] slot.
+the fd: the buffer is empty and `done()` is answered by the end (or the
+error) the `DirReader` has recorded.
 */
 impl FusedIterator for DirHandleIter<'_> {}
 
@@ -2649,24 +2965,11 @@ impl OpenHandles {
 }
 
 /*
-SAFETY: DashMap<RawFd, DirHandle> is not auto-Sync because DirHandle is
-!Sync (nix::dir::Dir is deliberately !Sync - readdir on a shared DIR*
-races). Sharing &OpenHandles is still sound because DashMap's per-shard
-RwLock makes &mut DirHandle access (checkout / for_each_mut) exclusive,
-and concurrent shared access (for_each / iter) only reaches `&self`
-methods of DirHandle - fd(), path(), state(), stat(), statx(), mtime(),
-path_fd(), try_clone(), lookup(), mkdir(), unlink(), rmdir(), rename(),
-as_raw_fd(), Hash, Eq - none of which touch the underlying DIR* stream
-state: they work on the fd alone (fstat / fstatat / openat2 / the
-`*at` mutators / readlink of procfs). A mutation while another thread
-lists the same handle is an ordinary concurrent directory change, which
-readdir tolerates (the entry may or may not be seen).
-
-INVARIANT: keep it that way. Any future `&self` method on DirHandle
-that reads or moves the DIR* position (readdir/telldir/seekdir/...)
-silently breaks this impl and must take `&mut self` instead.
+OpenHandles is Send and Sync by itself now that DirHandle is (asserted
+next to DirHandle, with the invariant that keeps it true). Up to 0.7 a
+handle held libc's `DIR*`, which is not Sync, and this was an
+`unsafe impl Sync` resting on the same invariant.
 */
-unsafe impl Sync for OpenHandles {}
 
 #[cfg(feature = "size_of")]
 impl SizeOf for OpenHandles {
@@ -2674,10 +2977,9 @@ impl SizeOf for OpenHandles {
         if self.0.capacity() > 0 {
             /*
             DashMap keeps `(key, value)` pairs inline in its hashbrown
-            tables, so the slot size is that tuple's size. Each handle's
-            heap children (glibc's DIR stream) are added by the recursion
-            below and must not be folded into the slot size as well - that
-            double counted every handle in earlier versions.
+            tables, so the slot size is that tuple's size. A handle has no
+            heap children of its own (see its `SizeOf`); the recursion
+            below stays for when it gets some.
             */
             let slot: usize = std::mem::size_of::<(RawFd, DirHandle)>();
             let used: usize = slot * self.0.len();
@@ -2816,17 +3118,17 @@ fn stat_time(secs: i64, nsecs: i64) -> TimeSinceEpoch {
 }
 
 /// Open a directory and return its handle.
-fn get_dir_handle(path: &Path) -> io::Result<Dir> {
+fn get_dir_handle(path: &Path) -> io::Result<OwnedFd> {
     /*
     - O_DIRECTORY: fail with ENOTDIR up front instead of e.g. blocking
-      forever on a FIFO before `fdopendir` gets a chance to reject it.
+      forever on a FIFO.
     - O_CLOEXEC: don't leak directory fds to exec'd children.
     - O_NONBLOCK: belt-and-suspenders against blocking opens (matches
       what std::fs::ReadDir passes to open(2)).
     */
     let flags: OFlag =
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-    Ok(Dir::open(path, flags, Mode::empty())?)
+    Ok(open(path, flags, Mode::empty())?)
 }
 
 /**
@@ -3140,27 +3442,6 @@ fn statx_raw(dirfd: RawFd, path: &CStr, flags: libc::c_int, mask: u32) -> io::Re
     Ok(st)
 }
 
-/**
-glibc: heap footprint of the stream for a just-opened directory: the header
-plus the `getdents` buffer, which `opendir` / `fdopendir` size from the
-directory's `st_blksize`. Called right after the open, so our `fstat`
-sees what glibc's own one did. Falls back to the 32 KiB minimum if the
-`fstat` fails.
-*/
-#[cfg(all(feature = "size_of", not(target_env = "musl")))]
-fn dir_stream_heap(dir: &Dir) -> usize {
-    let buf: usize = fstat(dir).map_or(DIR_STREAM_BUF_MIN, |st: libc::stat| {
-        (st.st_blksize as usize).clamp(DIR_STREAM_BUF_MIN, DIR_STREAM_BUF_MAX)
-    });
-    DIR_STREAM_HEADER + buf
-}
-
-/// Heap footprint of musl's stream: a constant (see [DIR_STREAM_MUSL]), no `fstat`.
-#[cfg(all(feature = "size_of", target_env = "musl"))]
-fn dir_stream_heap(_dir: &Dir) -> usize {
-    DIR_STREAM_MUSL
-}
-
 /// Open a file and return its handle.
 #[expect(dead_code)]
 fn get_file_handle(path: &Path) -> io::Result<File> {
@@ -3231,7 +3512,7 @@ listing early, in which case we return the error instead of a partial
 #[instrument(level = "trace", skip_all, ret)]
 fn directory_state(dir: &mut DirHandle) -> io::Result<DirectoryState> {
     // both stamped before the first readdir - see `state_changed_fast()`
-    let stamp: Option<DirStamp> = DirStamp::of(&dir.inner);
+    let stamp: Option<DirStamp> = DirStamp::of(&dir.fd);
     let started: TimeSinceEpoch = TimeSinceEpoch::new();
     let mut d_fold: DigestFold = DigestFold::default();
     let mut f_fold: DigestFold = DigestFold::default();
@@ -3246,59 +3527,6 @@ fn directory_state(dir: &mut DirHandle) -> io::Result<DirectoryState> {
         return Err(io::Error::from_raw_os_error(errno as i32));
     }
     Ok(DirectoryState::from_pass(&d_fold, &f_fold, started, stamp))
-}
-
-/**
-Return the next entry from the inner [nix::dir::Iter] as an [EntryExt],
-skipping `.` and `..`.
-
-Entries whose file type cannot be determined (`d_type` is `DT_UNKNOWN`
-and the `fstatat` fallback fails, e.g. due to permission denied) are
-yielded too - their `file_type()` returns `None` and the caller decides
-what to do. Silently dropping them would make a listable-but-unsearchable
-directory iterate as empty on filesystems that don't populate `d_type`.
-
-A `readdir` error ends the iteration: a persistent error (e.g. `ESTALE`
-on NFS, `EIO`) would otherwise be skipped forever and spin this loop. The
-error is deliberately left **unconsumed** in the [Peekable] slot, so it is
-sticky - callers can observe it via `peek()` and repeated calls return
-`None` without re-issuing failing `readdir` syscalls.
-
-If `stat == true`, we also `stat()` the entry before returning it.
-*/
-#[instrument(level = "trace", skip(it))]
-fn next<'h>(
-    it: &mut Peekable<Iter<'h>>,
-    dirfd: BorrowedFd<'h>,
-    stat: bool,
-) -> Option<EntryExt<'h>> {
-    loop {
-        match it.peek()? {
-            Ok(_) => {}
-            Err(e) => {
-                trace!(target: "readdir_err", "readdir failed, ending iteration: {e}");
-                return None;
-            }
-        }
-        let entry: Entry = it.next()?.expect("peeked entry was Ok");
-
-        /*
-        Sadly it appears that we cannot rely on the special "." and ".."
-        entries being returned first by the libc `readdir` call, so to
-        filter them out we must match each name.
-        */
-        if matches!(entry.file_name().to_bytes(), DOT1 | DOT2) {
-            continue;
-        }
-
-        // convert the [nix::dir::Entry] to our `EntryExt`
-        let entry: EntryExt<'h> = match stat {
-            false => EntryExt::new(&entry, dirfd),
-            true => EntryExt::new_statted(&entry, dirfd),
-        };
-        trace!(target: "name", "{:?} : {:?}", entry.name(), entry);
-        return Some(entry);
-    }
 }
 
 /* ################################# TESTS ################################# */
@@ -3441,7 +3669,7 @@ mod tests {
 
         // d_type unknown AND stat failing: yielded as "type unknown", counted
         // as a non-directory, typenum = DT_UNKNOWN
-        let dirfd: BorrowedFd = h.inner.as_fd();
+        let dirfd: BorrowedFd = h.fd.as_fd();
         let ghost = EntryExt {
             name: EntryName::new(c"does-not-exist"),
             ino: 0,
@@ -3471,7 +3699,7 @@ mod tests {
             name: EntryName::new(name),
             ino,
             d_type: Some(d_type),
-            dirfd: h.inner.as_fd(),
+            dirfd: h.fd.as_fd(),
             stat: OnceLock::new(),
         };
         let ino: u64 = 0x0123_4567_89ab_cdef;
@@ -3521,7 +3749,7 @@ mod tests {
             name: EntryName::new(c"does-not-exist"),
             ino: 0,
             d_type: None,
-            dirfd: h.inner.as_fd(),
+            dirfd: h.fd.as_fd(),
             stat: OnceLock::new(),
         };
         assert_eq!(ghost.stat(), None);
@@ -3529,7 +3757,7 @@ mod tests {
         assert!(ghost.is_statted());
         assert_eq!(ghost.stat_ref(), None);
         // attached again, the entry opens and stats as before
-        let back: EntryExt = statted.attach(h.inner.as_fd());
+        let back: EntryExt = statted.attach(h.fd.as_fd());
         assert_eq!(back, e);
         assert_eq!(back.read().unwrap().metadata().unwrap().len(), 3);
 
@@ -3722,27 +3950,195 @@ mod tests {
         assert_eq!(serde_json::from_str::<StateChange>(&json).unwrap(), change);
     }
 
-    #[cfg(all(feature = "size_of", target_env = "musl"))]
+    #[cfg(feature = "size_of")]
     #[test]
-    fn size_of_counts_musl_dir_stream() {
-        let h = DirHandle::new(std::env::temp_dir()).unwrap();
+    fn size_of_a_handle_is_its_struct() {
+        // no libc stream behind a handle: nothing on the heap, listed or not
+        let mut h = DirHandle::new(std::env::temp_dir()).unwrap();
+        let _ = h.iter().count();
         let total = h.size_of();
-        assert_eq!(total.total_bytes(), size_of::<DirHandle>() + DIR_STREAM_MUSL);
-        assert_eq!(total.distinct_allocations(), 1);
+        assert_eq!(total.total_bytes(), size_of::<DirHandle>());
+        assert_eq!(total.distinct_allocations(), 0);
     }
 
-    #[cfg(all(feature = "size_of", not(target_env = "musl")))]
+    /// A `linux_dirent64` record as the kernel lays one out, padded to 8 bytes.
+    fn dirent(ino: u64, d_type: u8, name: &[u8]) -> Vec<u8> {
+        let reclen: usize = (DIRENT_NAME_AT + name.len() + 1).next_multiple_of(8);
+        let mut rec: Vec<u8> = vec![0; reclen];
+        rec[..8].copy_from_slice(&ino.to_ne_bytes());
+        rec[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+        rec[18] = d_type;
+        rec[DIRENT_NAME_AT..DIRENT_NAME_AT + name.len()].copy_from_slice(name);
+        rec
+    }
+
+    /// A reader over `h` that holds `bytes` as if one `getdents64` had read them.
+    fn reader_over<'h>(h: &'h mut DirHandle, bytes: &[u8], skip_dots: bool) -> DirReader<'h> {
+        let mut reader: DirReader<'h> = DirReader::new(h, skip_dots);
+        let mut buf: Box<[u8]> = vec![0; DIR_BUF_SIZE].into_boxed_slice();
+        buf[..bytes.len()].copy_from_slice(bytes);
+        (reader.buf, reader.end) = (Some(buf), bytes.len());
+        reader
+    }
+
     #[test]
-    fn size_of_counts_the_actual_dir_stream_buffer() {
-        // glibc sizes the buffer from st_blksize, clamped to 32 KiB .. 1 MiB
-        for dir in [std::env::temp_dir(), PathBuf::from("/dev/shm")] {
-            let Ok(h) = DirHandle::new(&dir) else { continue };
-            let blksize: usize = h.stat().unwrap().st_blksize as usize;
-            let buf: usize = blksize.clamp(DIR_STREAM_BUF_MIN, DIR_STREAM_BUF_MAX);
-            let total = h.size_of();
-            assert_eq!(total.total_bytes(), size_of::<DirHandle>() + DIR_STREAM_HEADER + buf, "{dir:?}");
-            assert_eq!(total.distinct_allocations(), 1);
+    fn reader_parses_records_in_place() {
+        let mut h = DirHandle::new(std::env::temp_dir()).unwrap();
+        let long: Vec<u8> = vec![b'n'; 255];
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend(dirent(1, libc::DT_DIR, b"."));
+        bytes.extend(dirent(2, libc::DT_DIR, b".."));
+        bytes.extend(dirent(77, libc::DT_REG, b"a"));
+        bytes.extend(dirent(78, libc::DT_UNKNOWN, b"..."));
+        bytes.extend(dirent(u64::MAX, libc::DT_LNK, &long));
+        bytes.extend(dirent(80, 99, b"sub"));
+
+        let mut reader = reader_over(&mut h, &bytes, true);
+        assert!(reader.settle());
+        assert!(reader.settle(), "settling twice stays on the record");
+        let rec: DirRecord = reader.record();
+        assert_eq!((rec.name, rec.ino, rec.d_type), (&b"a\0"[..], 77, libc::DT_REG));
+        let a: EntryExt = reader.next_entry().unwrap();
+        assert_eq!((a.name_as_bytes(), a.ino(), a.d_type()), (&b"a"[..], 77, Some(Type::File)));
+        let dots: EntryExt = reader.next_entry().unwrap();
+        assert_eq!((dots.name_as_bytes(), dots.d_type()), (&b"..."[..], None), "three dots is a name");
+        let l: EntryExt = reader.next_entry().unwrap();
+        assert_eq!((l.name_as_bytes(), l.ino(), l.d_type()), (&long[..], u64::MAX, Some(Type::Symlink)));
+        assert_eq!(l.file_name().to_bytes(), &long[..]);
+        let odd: EntryExt = reader.next_entry().unwrap();
+        assert_eq!((odd.name_as_bytes(), odd.d_type()), (&b"sub"[..], None), "an undefined d_type is unknown");
+        drop(reader);
+
+        // the dots, when asked for
+        let mut reader = reader_over(&mut h, &bytes, false);
+        let names: Vec<Vec<u8>> = std::iter::from_fn(|| {
+            reader.settle().then(|| {
+                let name: Vec<u8> = reader.record().name.to_vec();
+                reader.advance();
+                name
+            })
+        })
+        .take(2)
+        .collect();
+        assert_eq!(names, [b".\0".to_vec(), b"..\0".to_vec()]);
+    }
+
+    #[test]
+    fn record_name_len_finds_the_first_nul() {
+        for len in 1..=70usize {
+            let name: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            for d_type in [libc::DT_UNKNOWN, libc::DT_REG] {
+                let rec: Vec<u8> = dirent(0, d_type, &name);
+                assert_eq!(record_name_len(&rec), Some(len), "len {len}");
+                // a NUL inside the name ends it there
+                for cut in 0..len {
+                    let mut short: Vec<u8> = rec.clone();
+                    short[DIRENT_NAME_AT + cut] = 0;
+                    assert_eq!(record_name_len(&short), Some(cut), "len {len} cut {cut}");
+                }
+                // no NUL at all, and records that are not a multiple of eight long
+                let mut full: Vec<u8> = rec.clone();
+                full[DIRENT_NAME_AT..].fill(b'x');
+                assert_eq!(record_name_len(&full), None, "len {len}");
+                for odd in 1..8 {
+                    let mut longer: Vec<u8> = full.clone();
+                    longer.extend(std::iter::repeat_n(b'y', odd));
+                    assert_eq!(record_name_len(&longer), None);
+                    *longer.last_mut().unwrap() = 0;
+                    assert_eq!(record_name_len(&longer), Some(longer.len() - 1 - DIRENT_NAME_AT));
+                }
+            }
         }
+        // the shortest record there is: a header and one byte
+        assert_eq!(record_name_len(&[0; DIRENT_NAME_AT + 1]), Some(0));
+        assert_eq!(record_name_len(&[1; DIRENT_NAME_AT + 1]), None);
+    }
+
+    #[test]
+    fn reader_ends_with_eio_on_a_record_it_cannot_trust() {
+        let mut h = DirHandle::new(std::env::temp_dir()).unwrap();
+        let good: Vec<u8> = dirent(5, libc::DT_REG, b"good");
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("a record that ends past the bytes read", {
+                let mut b = dirent(6, libc::DT_REG, b"cut");
+                b.truncate(b.len() - 1);
+                b
+            }),
+            ("a record shorter than its header", {
+                let mut b = dirent(6, libc::DT_REG, b"x");
+                b[16..18].copy_from_slice(&8u16.to_ne_bytes());
+                b
+            }),
+            ("a zero length", {
+                let mut b = dirent(6, libc::DT_REG, b"x");
+                b[16..18].copy_from_slice(&0u16.to_ne_bytes());
+                b
+            }),
+            ("a name without its NUL", {
+                let mut b = dirent(6, libc::DT_REG, b"abcde");
+                b[DIRENT_NAME_AT..].fill(b'x');
+                b
+            }),
+            ("less than a header", vec![1, 2, 3]),
+        ];
+        for (what, bad) in cases {
+            let mut bytes: Vec<u8> = good.clone();
+            bytes.extend(&bad);
+            let mut reader = reader_over(&mut h, &bytes, true);
+            assert_eq!(reader.next_entry().unwrap().name_as_bytes(), b"good", "{what}");
+            assert!(reader.next_entry().is_none(), "{what}");
+            assert_eq!(reader.error(), Some(Errno::EIO), "{what}");
+            assert!(!reader.settle(), "{what}: the error stays");
+            assert!(reader.buf.is_none(), "{what}: the buffer is given back");
+        }
+    }
+
+    #[test]
+    fn reader_keeps_its_buffer_for_the_pass_only() {
+        let dir: PathBuf = std::env::temp_dir()
+            .join(format!("dirhandle-unit-{}-reader", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // more than one buffer holds: about 280 bytes a record
+        let n: usize = 2 * DIR_BUF_SIZE / 280 + 50;
+        for i in 0..n {
+            std::fs::write(dir.join(format!("{i:0250}")), b"").unwrap();
+        }
+        // on its own thread, so that the spare buffer is this test's alone
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let spare = || -> bool {
+                    let buf: Option<Box<[u8]>> = SPARE_BUF.take();
+                    let has: bool = buf.is_some();
+                    SPARE_BUF.set(buf);
+                    has
+                };
+                let mut h = DirHandle::new(&dir).unwrap();
+                assert!(!h.moved && !spare());
+                let mut it: DirHandleIter = h.iter_untracked();
+                assert!(it.inner.buf.is_none(), "nothing is read before the first next()");
+                let first: EntryExt = it.next().unwrap();
+                assert!(it.inner.buf.is_some() && !spare());
+                let mut names: HashSet<Vec<u8>> = HashSet::from([first.name_as_bytes().to_vec()]);
+                names.extend(it.by_ref().map(|e| e.name_as_bytes().to_vec()));
+                assert_eq!(names.len(), n, "every entry once, across the refills");
+                assert!(it.inner.buf.is_none() && spare(), "given back at the end of the directory");
+                assert_eq!(it.error(), None);
+                drop(it);
+                assert!(h.moved);
+
+                // a pass dropped midway gives it back too, and the next one starts over
+                let mut it: DirHandleIter = h.iter_untracked();
+                let _ = it.next();
+                assert!(!spare());
+                drop(it);
+                assert!(spare());
+                assert_eq!(h.iter_untracked().count(), n);
+                assert_eq!(h.iter().count(), n, "the lookahead pass reads the same");
+                assert_eq!((h.state.dirs, h.state.files), (0, n));
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -298,6 +298,13 @@ fn iteration_basics() {
     let mut raw_count: usize = 0;
     h.for_each(|_| raw_count += 1).unwrap();
     assert_eq!(raw_count, 6, "4 entries + . + ..");
+    // and so does raw_iter(), an entry at a time
+    let mut raw: Vec<String> = unsafe { h.raw_iter() }.map(|e| e.unwrap().name()).collect();
+    raw.sort();
+    assert_eq!(raw, [".", "..", "a.txt", "adir", "b.txt", "zdir"]);
+    let dot: EntryExt = unsafe { h.raw_iter() }.map(Result::unwrap).find(|e| e.name_as_bytes() == b".").unwrap();
+    assert!(dot.is_dir());
+    assert_eq!(dot.ino(), fs::metadata(td.path()).unwrap().ino());
 }
 
 #[test]
@@ -383,6 +390,10 @@ fn readdir_error_ends_pass_without_finalizing() {
     let mut seen: usize = 0;
     let err = h.for_each(|_| seen += 1).expect_err("for_each()");
     assert_eq!((err.raw_os_error(), seen), (Some(libc::ENOTDIR), 0), "{err}");
+    // the raw pass yields the error once, as its last item
+    let mut raw = unsafe { h.raw_iter() };
+    assert_eq!(raw.next().map(|r| r.map(drop).map_err(|e| e as i32)), Some(Err(libc::ENOTDIR)));
+    assert!(raw.next().is_none() && raw.next().is_none());
 }
 
 /* ############################ ENTRY IDENTITY ############################# */

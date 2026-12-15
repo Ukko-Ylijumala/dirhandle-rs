@@ -15,7 +15,7 @@
 
 ## Overview
 
-**DirHandle** is a Rust library for efficient directory traversal and change detection on Linux. It wraps `nix::dir` entries in a compact type with metadata caching, stable hashing, and prioritized iteration, and provides a thread-safe pool for managing many open directory handles at once.
+**DirHandle** is a Rust library for efficient directory traversal and change detection on Linux. It reads directories with `getdents64` directly (four syscalls for an open, a listing and the close; no libc `DIR` stream, so an open handle holds no heap) into a compact entry type with metadata caching, stable hashing, and prioritized iteration, and provides a thread-safe pool for managing many open directory handles at once.
 
 ## Features
 

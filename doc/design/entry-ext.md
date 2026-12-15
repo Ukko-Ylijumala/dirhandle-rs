@@ -1,10 +1,10 @@
 # EntryExt — enriched directory entry
 
-`EntryExt<'h>` is built from a `nix::dir::Entry` and aims to feel like `std::fs::DirEntry` with a few additions. It is the unit yielded by every public iterator on `DirHandle`.
+`EntryExt<'h>` is built from a directory record (`EntryExt::from_record`, what the iterators use since 0.8; `EntryExt::new` still takes a `nix::dir::Entry`) and aims to feel like `std::fs::DirEntry` with a few additions. It is the unit yielded by every public iterator on `DirHandle`.
 
 ## Compact layout (v0.5.0)
 
-The `Entry` is **not** retained. Up to nix 0.30 an `Entry` was the raw 280-byte `dirent`, 256 bytes of it the `d_name` array, and the old `EntryExt` (dirent + `BorrowedFd` + inline `OnceLock<Option<libc::stat>>`) weighed about 440 bytes — every lookahead push/pop, `Peekable` slot and sort comparison moved that much. (nix 0.31's `Entry` is small but heap-allocates its name as a `CString`.) `EntryExt::new` copies out just what is needed:
+The `Entry` is **not** retained. Up to nix 0.30 an `Entry` was the raw 280-byte `dirent`, 256 bytes of it the `d_name` array, and the old `EntryExt` (dirent + `BorrowedFd` + inline `OnceLock<Option<libc::stat>>`) weighed about 440 bytes — every lookahead push/pop and sort comparison moved that much. (nix 0.31's `Entry` is small but heap-allocates its name as a `CString`.) `EntryExt::new` copies out just what is needed:
 
 | Field    | Type                                  | Notes |
 | -------- | ------------------------------------- | ----- |
